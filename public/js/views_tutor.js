@@ -1350,6 +1350,13 @@ export async function renderTutor(root, user, boot) {
           paused: form.querySelector("#fPaused").checked,
           slots: slots
         };
+        if (student) {
+          // The counts as they were when the form opened. If the tutor did not change
+          // them, the server keeps the stored counts, so a lesson marked done while
+          // the form was open is not undone by saving.
+          payload.remainingBefore = Number(s.remaining);
+          payload.boughtBefore = Number(s.bought);
+        }
         if (!student) {
           payload.amount = form.querySelector("#fPrice").value;
           payload.paid = form.querySelector("#fPaid").value === "1";

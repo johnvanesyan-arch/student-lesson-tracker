@@ -27,6 +27,13 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // The tutor's notes about a student and the student's phone number. Kept apart
+    // from the student record, which the student can read.
+    match /studentPrivate/{id} {
+      allow read: if isTutor();
+      allow write: if false;
+    }
+
     match /lessons/{id} {
       allow read: if isTutor() || isMine(resource.data);
       allow write: if false;

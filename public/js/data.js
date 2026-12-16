@@ -20,11 +20,40 @@ function listen(q, cb) {
   });
 }
 
+// Private fields live in studentPrivate (tutors only) and are added to each student
+// here, so the tutor screens read them as before.
+const PRIVATE_FIELDS = ["note", "phone"];
+
 export function watchStudents(isTutor, uid, cb) {
-  const q = isTutor
-    ? query(collection(db, "students"), orderBy("name"))
-    : query(collection(db, "students"), where("user", "==", uid));
-  return listen(q, cb);
+  if (!isTutor) return listen(query(collection(db, "students"), where("user", "==", uid)), cb);
+  let students = null;
+  let privateById = {};
+  const emit = () => {
+    if (!students) return;
+    cb(students.map((s) => {
+      const p = privateById[s.id] || {};
+      const out = Object.assign({}, s);
+      // A student not moved over yet still has the fields on its own record.
+      PRIVATE_FIELDS.forEach((k) => { out[k] = p[k] !== undefined ? p[k] : (s[k] || ""); });
+      return out;
+    }));
+  };
+  const stopStudents = listen(query(collection(db, "students"), orderBy("name")), (list) => {
+    students = list;
+    emit();
+  });
+  const stopPrivate = onSnapshot(collection(db, "studentPrivate"), (snap) => {
+    const next = {};
+    snap.docs.forEach((d) => { next[d.id] = d.data(); });
+    privateById = next;
+    emit();
+  }, (err) => {
+    console.error("live update failed:", err.message);
+  });
+  return () => {
+    stopStudents();
+    stopPrivate();
+  };
 }
 
 export function watchLessons(isTutor, uid, cb) {
