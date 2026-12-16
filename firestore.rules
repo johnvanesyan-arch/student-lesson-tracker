@@ -1,0 +1,57 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isTutor() {
+      return signedIn() &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'tutor';
+    }
+
+    function isMine(data) {
+      return signedIn() && data.user == request.auth.uid;
+    }
+
+    // Profiles are written by the server only.
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isTutor());
+      allow write: if false;
+    }
+
+    // All changes go through Cloud Functions, so clients may only read.
+    match /students/{id} {
+      allow read: if isTutor() || isMine(resource.data);
+      allow write: if false;
+    }
+
+    match /lessons/{id} {
+      allow read: if isTutor() || isMine(resource.data);
+      allow write: if false;
+    }
+
+    match /history/{id} {
+      allow read: if isTutor() || isMine(resource.data);
+      allow write: if false;
+    }
+
+    match /notifications/{id} {
+      allow read: if isMine(resource.data);
+      allow update: if isMine(resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      allow create, delete: if false;
+    }
+
+    // Each user keeps their own push subscriptions.
+    match /pushSubscriptions/{uid}/devices/{deviceId} {
+      allow read, write: if signedIn() && request.auth.uid == uid;
+    }
+
+    // Server settings (push keys). Never readable by clients.
+    match /config/{doc} {
+      allow read, write: if false;
+    }
+  }
+}
