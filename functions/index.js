@@ -796,18 +796,10 @@ async function generateForStudentGroups(student, timeZone) {
 
 /* ---------- scheduler ---------- */
 
-async function sendReminders(timeZone, map) {
+// `docs` are the scheduled lessons of the next 25 hours, already read by runReminders.
+async function sendReminders(timeZone, map, docs) {
   const now = new Date();
-  const soon = new Date(now.getTime() + 25 * 3600000);
-  const snap = await db.collection("lessons")
-    .where("status", "==", "scheduled")
-    .where("start", ">=", TS.fromDate(now))
-    .where("start", "<=", TS.fromDate(soon))
-    .orderBy("start")
-    .limit(300)
-    .get();
-
-  for (const doc of snap.docs) {
+  for (const doc of docs) {
     const lesson = doc.data();
     const start = toDate(lesson.start);
     if (!start) continue;
@@ -903,8 +895,40 @@ async function tutorSummary(timeZone, map) {
   });
 }
 
-async function runScheduler() {
-  const timeZone = await appTimezone();
+// The students a list of lessons belongs to, read in one call instead of the whole
+// collection.
+async function studentsFor(lessonDocs) {
+  const ids = Array.from(new Set(lessonDocs.map((d) => d.data().student).filter(Boolean)));
+  const map = {};
+  if (!ids.length) return map;
+  const snaps = await db.getAll(...ids.map((id) => db.collection("students").doc(id)));
+  snaps.forEach((snap) => {
+    if (snap.exists) map[snap.id] = Object.assign({ id: snap.id }, snap.data());
+  });
+  return map;
+}
+
+// Reminders and the tutor's summary look at the next hours only, so they run every
+// five minutes and read just the lessons in that window and their students.
+async function runReminders(timeZone) {
+  const now = new Date();
+  const soon = new Date(now.getTime() + 25 * 3600000);
+  const upcoming = await db.collection("lessons")
+    .where("status", "==", "scheduled")
+    .where("start", ">=", TS.fromDate(now))
+    .where("start", "<=", TS.fromDate(soon))
+    .orderBy("start")
+    .limit(300)
+    .get();
+  const map = await studentsFor(upcoming.docs);
+  await sendReminders(timeZone, map, upcoming.docs);
+  await tutorSummary(timeZone, map);
+}
+
+// Filling in weekly lessons up to three weeks ahead, package alerts and moving old
+// private fields read every student and group. None of it is urgent: every change
+// the tutor makes fills in lessons straight away, so this runs once an hour.
+async function runHourly(timeZone) {
   const snap = await db.collection("students").get();
   const students = snap.docs.map((d) => Object.assign({ id: d.id }, d.data()));
   const map = {};
@@ -921,9 +945,15 @@ async function runScheduler() {
   for (const s of students) {
     await generateForStudent(s, timeZone);
   }
-  await sendReminders(timeZone, map);
   await packageAlerts(students);
-  await tutorSummary(timeZone, map);
+}
+
+// `full` runs everything (the tutor's "run now" button). The scheduled run does the
+// hourly part in its first run of each hour.
+async function runScheduler(full) {
+  const timeZone = await appTimezone();
+  if (full || new Date().getUTCMinutes() < 5) await runHourly(timeZone);
+  await runReminders(timeZone);
 }
 
 /* ---------- http api ---------- */
@@ -1047,7 +1077,7 @@ app.post("/bootstrap", wrap(async (req, res) => {
 
   let user;
   try {
-    user = await auth.createUser({ email: email, password: password, displayName: name, emailVerified: true });
+    user = await auth.createUser({ email: email, password: password, displayName: name, emailVerified: false });
   } catch (e) {
     // Nothing was created, so the claim is handed back and the page can be used again.
     await claim.delete().catch(() => {});
@@ -1091,11 +1121,33 @@ app.post("/settings/timezone", wrap(async (req, res) => {
 app.post("/scheduler/run", wrap(async (req, res) => {
   const user = await requireTutor(req, res);
   if (!user) return;
-  await runScheduler();
+  await runScheduler(true);
   res.json({ ok: true });
 }));
 
 /* invites */
+
+// Sign-ups through referral links, per UTC day: at most this many per link and in all.
+// Assumption: a small tutoring business gets far fewer genuine referral sign-ups than
+// this; the limits only stop someone creating accounts in bulk with a link.
+const REFERRAL_SIGNUPS_PER_LINK_PER_DAY = 3;
+const REFERRAL_SIGNUPS_PER_DAY = 20;
+
+// Takes one sign-up slot for today, or returns false when the day's limit is reached.
+async function takeReferralSignupSlot(code) {
+  const ref = db.collection("config").doc("referralSignups");
+  const today = new Date().toISOString().slice(0, 10);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const data = snap.exists && snap.data().day === today ? snap.data() : { day: today, total: 0, perLink: {} };
+    const perLink = data.perLink || {};
+    const used = Number(perLink[code] || 0);
+    if (Number(data.total || 0) >= REFERRAL_SIGNUPS_PER_DAY || used >= REFERRAL_SIGNUPS_PER_LINK_PER_DAY) return false;
+    perLink[code] = used + 1;
+    tx.set(ref, { day: today, total: Number(data.total || 0) + 1, perLink: perLink, updatedAt: TS.now() });
+    return true;
+  });
+}
 
 async function studentByToken(token) {
   const snap = await db.collection("students").where("inviteToken", "==", token).limit(1).get();
@@ -1128,9 +1180,13 @@ app.post("/invite/:token/register", wrap(async (req, res) => {
     if (!newName) return res.status(400).json({ error: "Enter your name." });
     if (!newEmail || !newEmail.includes("@")) return res.status(400).json({ error: "Enter a valid email address." });
     if (newPassword.length < 8) return res.status(400).json({ error: "Use a password of at least 8 characters." });
+    // A referral link needs no sign-in, so the number of accounts it can make is limited.
+    if (!(await takeReferralSignupSlot(req.params.token))) {
+      return res.status(429).json({ error: "Too many sign-ups through this link today. Please try again tomorrow or ask your tutor for an invite." });
+    }
     let newUser;
     try {
-      newUser = await auth.createUser({ email: newEmail, password: newPassword, displayName: newName, emailVerified: true });
+      newUser = await auth.createUser({ email: newEmail, password: newPassword, displayName: newName, emailVerified: false });
     } catch (e) {
       return res.status(400).json({ error: "Could not create the account. That email may already be registered." });
     }
@@ -1157,61 +1213,43 @@ app.post("/invite/:token/register", wrap(async (req, res) => {
   if (!email || !email.includes("@")) return res.status(400).json({ error: "Enter a valid email address." });
   if (password.length < 8) return res.status(400).json({ error: "Use a password of at least 8 characters." });
 
+  // The invite is claimed in a transaction before the account is made, so two people
+  // opening the same link at the same moment cannot both create an account for it.
+  const token = req.params.token;
+  const studentRef = db.collection("students").doc(student.id);
+  const claimed = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(studentRef);
+    if (!snap.exists) return false;
+    const now = snap.data();
+    if (now.user || now.inviteToken !== token) return false;
+    tx.update(studentRef, { inviteToken: "", updatedAt: TS.now() });
+    return true;
+  });
+  if (!claimed) return res.status(409).json({ error: "This invite has already been used. Sign in instead." });
+
   let user;
   try {
-    user = await auth.createUser({ email: email, password: password, displayName: name, emailVerified: true });
+    user = await auth.createUser({ email: email, password: password, displayName: name, emailVerified: false });
   } catch (e) {
+    // No account was made, so the link is handed back and can be used again.
+    await studentRef.update({ inviteToken: token, updatedAt: TS.now() }).catch(() => {});
     return res.status(400).json({ error: "Could not create the account. That email may already be registered." });
   }
 
-  const batch = db.batch();
-  batch.set(db.collection("users").doc(user.uid), { name: name, email: email, role: "student", createdAt: TS.now() });
-  batch.update(db.collection("students").doc(student.id), { user: user.uid, inviteToken: "", updatedAt: TS.now() });
+  const ops = [
+    (batch) => batch.set(db.collection("users").doc(user.uid), { name: name, email: email, role: "student", createdAt: TS.now() }),
+    (batch) => batch.update(studentRef, { user: user.uid, updatedAt: TS.now() })
+  ];
   for (const coll of ["lessons", "history"]) {
     const rows = await db.collection(coll).where("student", "==", student.id).get();
     rows.docs.forEach((d) => {
-      if (!d.data().user) batch.update(d.ref, { user: user.uid });
+      if (!d.data().user) ops.push((batch) => batch.update(d.ref, { user: user.uid }));
     });
   }
-  await batch.commit();
+  await commitChunks(ops);
 
   await notifyUser(user.uid, { type: "welcome", title: "Welcome, " + name, body: "Your lessons, package and notifications will appear here." });
   res.status(201).json({ ok: true, email: email });
-}));
-
-// The student's own referral link, so they can bring a friend.
-app.get("/my/referral", wrap(async (req, res) => {
-  const user = await requireUser(req, res);
-  if (!user) return;
-  const snap = await db.collection("students").where("user", "==", user.uid).limit(1).get();
-  if (snap.empty) return res.json({ code: "", link: "" });
-  const student = Object.assign({ id: snap.docs[0].id }, snap.docs[0].data());
-  const code = await ensureReferralCode(student);
-  res.json({ code: code, link: "/invite/" + code });
-}));
-
-// Every referral, so the tutor can see what was given and why.
-app.get("/referrals", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
-  const snap = await db.collection("referrals").orderBy("createdAt", "desc").limit(200).get();
-  const map = await studentsMap();
-  const list = snap.docs.map((d) => {
-    const r = d.data();
-    const referrer = map[r.referrer];
-    const fresh = map[r.newStudent];
-    return {
-      id: d.id,
-      referrer: referrer ? referrer.name : "Removed student",
-      referrerId: r.referrer,
-      newStudent: fresh ? fresh.name : "Removed student",
-      newStudentId: r.newStudent,
-      bonus: r.bonus === true,
-      skipped: r.skipped === true,
-      note: r.note || "",
-      createdAt: iso(r.createdAt)
-    };
-  });
-  res.json({ referrals: list });
 }));
 
 // The student's own referral link, so they can bring a friend.
@@ -1913,11 +1951,15 @@ app.post("/lessons/:id/request", wrap(async (req, res) => {
 
   const timeZone = await appTimezone();
   const who = student ? student.name : "A student";
+  // The student cannot see the tutor's other lessons, so the request is accepted
+  // either way; the tutor is told about a clash here and asked again on approval.
+  const busy = type === "reschedule" ? await lessonClash(toDate(patch.requestStart), lesson.student) : [];
   await notifyTutors({
     type: "request",
     title: who + (type === "cancel" ? " asked to cancel a lesson" : " asked to move a lesson"),
     body: whenText(lesson.start, timeZone) +
       (type === "reschedule" && patch.requestStart ? " → " + whenText(patch.requestStart, timeZone) : "") +
+      (busy.length ? " (clashes with " + busy.join(", ") + ")" : "") +
       (patch.requestNote ? " — " + patch.requestNote : "")
   });
   res.json({ lesson: serialize(await db.collection("lessons").doc(lesson.id).get()) });
@@ -1954,6 +1996,14 @@ app.post("/lessons/:id/decision", wrap(async (req, res) => {
   if (lesson.requestStatus !== "pending") return res.status(400).json({ error: "There is no open request for this lesson." });
 
   const approve = !!req.body.approve;
+  // Moving to a time the tutor already teaches at needs a second yes.
+  if (approve && lesson.requestType === "reschedule" && lesson.requestStart && !req.body.allowClash) {
+    const newStart = toDate(lesson.requestStart);
+    const busy = await lessonClash(newStart, lesson.student);
+    if (busy.length) {
+      return res.status(409).json({ clash: true, error: clashText(busy, whenText(newStart, await appTimezone())) });
+    }
+  }
   const student = await getStudent(lesson.student);
   const target = lesson.user || (student && student.user);
   const patch = { requestStatus: approve ? "approved" : "declined", updatedAt: TS.now() };
@@ -2865,7 +2915,7 @@ app.post("/tutors", wrap(async (req, res) => {
   if (password.length < 8) return res.status(400).json({ error: "Use a password of at least 8 characters." });
   let user;
   try {
-    user = await auth.createUser({ email: email, password: password, displayName: name, emailVerified: true });
+    user = await auth.createUser({ email: email, password: password, displayName: name, emailVerified: false });
   } catch (e) {
     return res.status(400).json({ error: "Could not create the account. Is that email already used?" });
   }

@@ -81,10 +81,21 @@ export async function renderTutor(root, user, boot) {
       if (state.tab === "schedule") loadMonth();
       else render();
     }));
-    unsubs.push(watchLessonsByStatus("done", (list) => {
-      state.doneLessons = list;
-      render();
-    }));
+    // Done lessons are only counted from the start of each student's current package
+    // (see lessonCounts), so only those since the oldest current package are loaded.
+    // The listener starts once the package starts are known and moves when they do.
+    let doneStop = null;
+    let doneSince = -1;
+    const watchDone = (since) => {
+      if (doneStop && since === doneSince) return;
+      if (doneStop) doneStop();
+      doneSince = since;
+      doneStop = watchLessonsByStatus("done", (list) => {
+        state.doneLessons = list;
+        render();
+      }, since ? new Date(since) : null);
+    };
+    unsubs.push(() => { if (doneStop) doneStop(); });
     unsubs.push(watchLessonsByStatus("scheduled", (list) => {
       state.scheduledLessons = list;
       render();
@@ -98,6 +109,11 @@ export async function renderTutor(root, user, boot) {
         if (!map[h.student] || ms > map[h.student]) map[h.student] = ms;
       });
       state.packageStarts = map;
+      // The oldest current package among students who are not archived. A student with
+      // no package record yet is counted from that date too.
+      const active = state.students.length ? state.students.filter((st) => !st.archived) : null;
+      const starts = (active ? active.map((st) => map[st.id]) : Object.keys(map).map((k) => map[k])).filter(Boolean);
+      watchDone(starts.length ? Math.min.apply(null, starts) : 0);
       render();
     }));
     unsubs.push(watchNotifications(user.uid, (list) => {
@@ -1356,6 +1372,17 @@ export async function renderTutor(root, user, boot) {
           // the form was open is not undone by saving.
           payload.remainingBefore = Number(s.remaining);
           payload.boughtBefore = Number(s.bought);
+          // Only what the tutor changed is sent. The server keeps every field that is
+          // left out, so two tutors editing different fields of the same student at
+          // the same time do not undo each other's change.
+          const text = (v) => String(v == null ? "" : v).trim();
+          ["name", "note", "phone"].forEach((k) => { if (text(payload[k]) === text(s[k])) delete payload[k]; });
+          // The server stores the email in lower case.
+          if (text(payload.inviteEmail).toLowerCase() === text(s.inviteEmail).toLowerCase()) delete payload.inviteEmail;
+          ["perWeek", "threshold"].forEach((k) => { if (Number(payload[k]) === Number(s[k] || 0)) delete payload[k]; });
+          if (!!payload.paused === !!s.paused) delete payload.paused;
+          const slotKey = (list) => JSON.stringify((list || []).map((x) => ({ day: Number(x.day), time: x.time, duration: Number(x.duration) || 60 })));
+          if (slotKey(payload.slots) === slotKey(s.slots)) delete payload.slots;
         }
         if (!student) {
           payload.amount = form.querySelector("#fPrice").value;
@@ -2356,7 +2383,11 @@ export async function renderTutor(root, user, boot) {
     } else if (act === "approve" || act === "decline") {
       btn.disabled = true;
       try {
-        await api("POST", "/api/lessons/" + id + "/decision", { approve: act === "approve" });
+        const decided = await sendWithClash((allowClash) => api("POST", "/api/lessons/" + id + "/decision", { approve: act === "approve", allowClash: allowClash }));
+        if (!decided) {
+          btn.disabled = false;
+          return;
+        }
         toast(act === "approve" ? "Request approved" : "Request declined");
         load();
       } catch (err) {

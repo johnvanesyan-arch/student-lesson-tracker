@@ -67,8 +67,13 @@ export function watchLessons(isTutor, uid, cb) {
   return listen(q, cb);
 }
 
-export function watchLessonsByStatus(status, cb) {
-  return listen(query(collection(db, "lessons"), where("status", "==", status)), cb);
+// With `since`, only lessons last changed on or after that date. The tutor screen uses
+// this for done lessons, which otherwise grow by every lesson ever taught.
+export function watchLessonsByStatus(status, cb, since) {
+  const q = since
+    ? query(collection(db, "lessons"), where("status", "==", status), where("updatedAt", ">=", since))
+    : query(collection(db, "lessons"), where("status", "==", status));
+  return listen(q, cb);
 }
 
 export async function fetchScheduledForStudent(studentId) {

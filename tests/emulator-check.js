@@ -159,6 +159,44 @@ async function main() {
   const rp = await Promise.all([1, 2, 3].map(() => call("POST", "/students/" + cat + "/package", { size: 10 }, T)));
   check("3 parallel qualifying packages: referral bonus paid once", rp.every((d) => d.status === 200) && (await remainingOf(ann)) === annBefore + 1 && (await remainingOf(cat)) === 31, { ann: await remainingOf(ann), annBefore, cat: await remainingOf(cat) });
 
+  // ---- 3. invites, referral limits, clashes, reminders
+  const authAdmin = require(require.resolve("firebase-admin/auth", { paths: [path] })).getAuth();
+  check("new accounts are not marked as verified", (await authAdmin.getUserByEmail("ann@x.test")).emailVerified === false);
+
+  const dan = (await call("POST", "/students", { name: "Dan", bought: 4, remaining: 4, perWeek: 0, threshold: 1, slots: [] }, T)).body.student.id;
+  const danInvite = (await call("POST", "/students/" + dan + "/invite", {}, T)).body.token;
+  const regs = await Promise.all(["dan1@x.test", "dan2@x.test"].map((email) =>
+    call("POST", "/invite/" + danInvite + "/register", { email, password: "password1" })));
+  const accounts = (await Promise.all(["dan1@x.test", "dan2@x.test"].map((e) => authAdmin.getUserByEmail(e).then(() => 1, () => 0)))).reduce((a, b) => a + b, 0);
+  check("2 parallel sign-ups on one invite: one account", regs.filter((r) => r.status === 201).length === 1 && accounts === 1, { codes: regs.map((r) => r.status), accounts });
+
+  const more = [];
+  for (const e of ["r2@x.test", "r3@x.test", "r4@x.test"]) {
+    more.push((await call("POST", "/invite/" + code + "/register", { name: e, email: e, password: "password1" })).status);
+  }
+  check("referral link: 3 sign-ups a day, the 4th refused", more[0] === 201 && more[1] === 201 && more[2] === 429, more);
+
+  // A move request onto a time the tutor already teaches at.
+  const at = new Date(Date.now() + 3 * 86400000); at.setUTCMinutes(7, 0, 0);
+  const benLesson = (await call("POST", "/lessons", { studentId: ben, start: at.toISOString(), allowClash: true }, T)).body.lesson;
+  const annLesson = (await call("POST", "/lessons", { studentId: ann, start: new Date(at.getTime() + 86400000).toISOString(), allowClash: true }, T)).body.lesson;
+  const rq = await call("POST", "/lessons/" + annLesson.id + "/request", { type: "reschedule", start: at.toISOString() }, A);
+  check("student can ask to move onto a busy time", rq.status === 200, rq.body);
+  const tutorUid = (await authAdmin.getUserByEmail("t@x.test")).uid;
+  const notes = (await db.collection("notifications").where("user", "==", tutorUid).get()).docs.map((d) => d.data());
+  check("tutor is told about the clash", notes.some((n) => /asked to move/.test(n.title) && /clashes with/.test(n.body)), notes.filter((n) => /move/.test(n.title)).map((n) => n.body));
+  const d1 = await call("POST", "/lessons/" + annLesson.id + "/decision", { approve: true }, T);
+  check("approving a clashing move asks first", d1.status === 409 && d1.body.clash === true, d1.body);
+  const d2 = await call("POST", "/lessons/" + annLesson.id + "/decision", { approve: true, allowClash: true }, T);
+  check("...and goes ahead when confirmed", d2.status === 200 && d2.body.lesson.start === at.toISOString(), d2.body.lesson && d2.body.lesson.start);
+
+  // Reminders still go out from the five-minute part of the scheduler.
+  const soonLesson = (await call("POST", "/lessons", { studentId: ann, start: new Date(Date.now() + 20 * 60000).toISOString(), allowClash: true }, T)).body.lesson;
+  await call("POST", "/scheduler/run", {}, T);
+  const annUid = (await authAdmin.getUserByEmail("ann@x.test")).uid;
+  const rem = (await db.collection("notifications").where("user", "==", annUid).get()).docs.map((d) => d.data()).filter((n) => n.dedupeKey === "rem:0.5:" + soonLesson.id);
+  check("half-hour reminder sent", rem.length === 1, rem.length);
+
   // delete removes private
   await call("DELETE", "/students/" + legacy.id, null, T);
   check("delete removes private doc", !(await db.collection("studentPrivate").doc(legacy.id).get()).exists);
