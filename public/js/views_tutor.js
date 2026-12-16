@@ -86,8 +86,11 @@ export async function renderTutor(root, user, boot) {
     // The listener starts once the package starts are known and moves when they do.
     let doneStop = null;
     let doneSince = -1;
+    // Restarted only when older lessons are needed. A later start date is covered by
+    // the list already loaded (lessonCounts filters by date), and every restart makes
+    // the database library cancel and reopen a connection request.
     const watchDone = (since) => {
-      if (doneStop && since === doneSince) return;
+      if (doneStop && since >= doneSince) return;
       if (doneStop) doneStop();
       doneSince = since;
       doneStop = watchLessonsByStatus("done", (list) => {
