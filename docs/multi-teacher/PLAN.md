@@ -50,7 +50,7 @@ The ones marked **open** need your call (section 15). The rest follow from the c
 | D6 | A student can have several teachers | Recommended (11 Dec) |
 | D7 | What a teacher may do through the API | **Decided 17 Dec**: the tables in section 8.2 |
 | D8 | What happens to existing second "tutor" accounts | **Decided 17 Dec**: converted to `teacher`, in Phase 3 (section 12) |
-| D9 | Who teaches a group | **Open**: assumption in section 4.4 |
+| D9 | Who teaches a group | **Decided 17 Dec**: a set teacher on each group (section 4.4) |
 | D10 | Cover teachers now or later | **Open**: section 11 |
 
 Not in scope: billing, public signup, a parent portal, payroll.
@@ -199,15 +199,24 @@ A document without `orgId` or `teacherIds` is invisible to teachers and still vi
 the student [emulator B4, `sOld`]. Missing data fails closed. The backfill (section 12) is still
 required, or teachers see an incomplete schedule.
 
-### 4.4 Groups [assumption D9]
+### 4.4 Groups (D9, decided 17 Dec 2026)
 
-I assume **a group class is taught by one teacher (or a fixed set), set on the group**, not inherited
-from the members' individual teachers. A student in teacher B's group whose individual teacher is A
+**A group class is taught by a teacher (or a fixed set) chosen on the group** (`groups/{id}.teachers`),
+not inherited from the members' individual teachers. The owner picks it in the group form. A group saved
+without one gets the owner, which is also what the backfill sets for existing groups. A student in teacher B's group whose individual teacher is A
 then has `teacherIds = [A, B]`. Both see all of that student's lessons. That is reasonable: the student
 is a student of both, and A needs to see B's group times to avoid clashes.
 
-If instead you want B to see *only* the group lessons, lessons need per-lesson lists and the server
-must stamp individual and group lessons differently. It's possible, but more code; I don't recommend it.
+**Seeing is wider than acting.** Visibility follows the student (`teacherIds`, above). Acting on a lesson
+follows the lesson:
+
+| Lesson | Who may mark done / undo / note / move / cancel it |
+|---|---|
+| Group lesson (`lesson.group` set) | the group's `teachers` (and the owner) |
+| Individual lesson | the student's own `teachers` and active cover (and the owner) |
+
+So A sees B's group lessons for s1 (useful for avoiding clashes) but cannot mark them done, and B cannot
+mark A's individual lessons done. Section 8.1 has the check (`canActOnLesson`).
 
 ---
 
@@ -343,9 +352,21 @@ async function requireTutor(req, res)   // role === "tutor"
 async function requireStaff(req, res)   // role === "tutor" || role === "teacher"
 function canSeeStudent(user, student)   // tutor: same org (once orgs are enforced); teacher: student.teacherIds includes uid
 async function requireStudentAccess(req, res, studentId)   // requireStaff + getStudent + canSeeStudent, else 403/404
+function canActOnLesson(user, lesson, student, group)     // tutor: yes; group lesson: group.teachers has uid;
+                                                          // individual: student.teachers or active cover has uid
 ```
 
 Answer **404, not 403**, for a student the teacher may not see, so ids can't be probed.
+
+**Lesson actions are checked per lesson, not per student** (D9). This matters because the individual-lesson
+endpoints accept group lessons too [code, 17 Dec]:
+- `POST /students/:id/lesson-done` takes any lesson of the student, and **without a `lessonId` it picks the
+  student's next scheduled lesson, group or not** (`index.js:1394–1402`). For a teacher, that fallback
+  must pick the next lesson the teacher may act on, or answer "no lesson of yours to mark".
+- `PATCH /lessons/:id` (`index.js:1598`), `POST /lessons/:id/undo-done` and `/decision` do not look at
+  `lesson.group` either. Each calls `canActOnLesson`.
+- `POST /day/done` and `/day/undo` act only on that day's lessons that pass `canActOnLesson`.
+- `/group-lessons/*` act on groups whose `teachers` include the caller.
 
 ### 8.2 What a teacher may do (D7, decided 17 Dec 2026)
 
@@ -574,7 +595,7 @@ Each phase is deployable and reversible on its own.
    may move and add lessons for their own students.
 2. ~~**D8: existing extra "tutor" accounts.**~~ **Decided 17 Dec 2026:** convert all of them to
    `teacher`, one at a time in Phase 3 (section 12, step 12), after their students are assigned.
-3. **D9: groups taught by a set teacher, as in 4.4.** Recommended yes.
+3. ~~**D9: groups taught by a set teacher.**~~ **Decided 17 Dec 2026:** yes, chosen on each group; acting on a lesson is checked per lesson (4.4, 8.1).
 4. **D10: cover.** Recommended: data now, UI later.
 5. **Invite tokens off the student document** (section 13). Low risk (checked 17 Dec). Optional; do it only if Phase 2 has room.
 
