@@ -2022,6 +2022,10 @@ export async function renderTutor(root, user, boot) {
       body += '<p class="hint">' + esc(who) + " teaches " + theirGroups.length + " " + plural(theirGroups.length, "group", "groups") + ": " +
         esc(theirGroups.map((g) => g.name).join(", ")) + ". The cover teacher runs these groups' lessons too.</p>";
     }
+    if (leftOver.length) {
+      body += '<p class="hint">Cover still running from ' + esc(who) + "'s absence on students and groups not listed above: " +
+        esc(leftOver.map((x) => (x.name || "") + (x.archived ? " (archived)" : "")).join(", ")) + ".</p>";
+    }
     const coverIds = Object.keys(current);
     if (coverIds.length) {
       body += '<div class="section-title">Covering now</div><div class="panel" style="margin-bottom:12px">' + coverIds.map((uid) =>
