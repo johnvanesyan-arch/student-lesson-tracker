@@ -25,7 +25,7 @@ checking against them changed the design:
 | 11 Dec plan | This plan | Reason |
 |---|---|---|
 | Teachers write some fields of `students` / `lessons` directly from the browser | **No client writes at all, as today.** Teachers act through the API | Live rules block every client write to these collections [code: `firestore.rules`]. A direct `status: "done"` write would skip the server's bookkeeping (lessons left, history, notifications). One write path means one place to check |
-| Role and org from Firebase Auth custom claims | **Role and org from `users/{uid}` with `get()`**, as the live rules already do | Takes effect on the next request, with no token refresh step. Removing a teacher cuts access at once [emulator B7]. Claims would keep working for up to an hour after removal |
+| Role and org from Firebase Auth custom claims | **Role and org from `users/{uid}` with `get()`**, as the live rules already do | Takes effect on the next request, with no token refresh step. Removing a teacher cuts access at once [emulator B7]. With claims, an already-issued token would likely keep its old role until it expires (about an hour) [unverified: Firebase docs not reachable from this session] |
 | Owner limited to their org from Phase 1 | **Owner org check deferred to Phase 4** | Today's client asks for all students with no `orgId` filter. Rules are not filters, so an org check would refuse those queries and lock you out. The old proposal fails exactly this check [emulator A1 with the old file] |
 | Students identified by a `student` role in claims | **Unchanged: a student reads documents where `user == uid`** | Existing students have no claims. The old proposal locked them out [emulator A2 with the old file] |
 | `pushSubscriptions/{uid}/{device}` | **`pushSubscriptions/{uid}/devices/{deviceId}`**, as today | The old path did not match where devices are saved (`data.js:110`). Push would have stopped [emulator A3 with the old file] |
@@ -134,7 +134,7 @@ Why `get()` on the profile instead of claims (D4):
 
 | | `get(users/uid)` (recommended) | Custom claims |
 |---|---|---|
-| Removing or demoting a teacher | Effective on the next request [emulator B7] | Old token keeps working up to 1 hour |
+| Removing or demoting a teacher | Effective on the next request [emulator B7] | Likely keeps working until the token expires, about 1 hour [unverified] |
 | Extra machinery | None, the live rules already do this | Set claims on every change, force token refresh on clients, handle stale tokens |
 | Cost | One billed document read per rules evaluation (per query or listener start, not per result) [unverified: Firebase billing docs say reads made by rules are charged; check one day of usage after Phase 1] | None |
 | Limits | Uses 1 of the 10 document accesses a request may make | None |
@@ -242,6 +242,10 @@ existing `users` rule only opens other profiles to `isTutor()`.
 |---|---|---|---|---|
 | A. The current app keeps working (owner + student queries copied from `data.js`, push, notifications) | A1–A4 | pass | pass | **A1, A2, A3 fail** |
 | B. Teacher isolation (own students only, shared student, wider queries refused, other org refused, removal takes effect at once, no profile = nothing) | B1–B8 | pass | B1–B4, B7 fail (no teacher role yet; expected) | B1–B4, B7 fail (it reads role from claims, which this suite does not set) |
+
+This suite runs without sign-in claims, so on its own it can't show *why* the old file fails A1–A3.
+`tests/old-proposal.test.mjs` re-runs those cases with claims set exactly as the 11 Dec plan intended;
+the failures remain. See `VERIFICATION.md`.
 | C. What stays closed (no client writes, profiles, payments, push keys, other students) | C1–C4 | pass | pass | C2 fails |
 
 The A checks are the ones that matter for a safe deploy. They show the new file accepts every query
@@ -431,9 +435,14 @@ plus the owner when `owner` is true.
 | Referral (`:1886`) | no | yes |
 | Upcoming-lessons summary (`:776`) | each teacher gets a summary of **their** lessons | the whole school |
 
-The owner already gets a summary of upcoming lessons (`tutorSummary`, `index.js:738`), not one message
-per lesson. The 11 Dec "daily digest" idea is therefore mostly built. Splitting the summary per teacher
-is the only new part. Decide after a month of real use whether the owner wants fewer notifications.
+Correction (checked 17 Dec): `tutorSummary` (`index.js:738`) is **not** a digest. It is a heads-up
+("N lessons coming up") sent when the next lesson is less than 2 hours away, listing the lessons of the
+next 12 hours. It can fire several times a day. What the owner does **not** get today is one message
+per lesson marked done: marking done notifies only the student (`index.js:1325`). So the 11 Dec worry
+("200 notifications a week to the owner") does not apply to the current code, and a daily digest is not
+needed to prevent it. With teachers, the owner's volume is set by the table above (requests, absences,
+messages, package alerts). Splitting the heads-up per teacher is the only required change. Build a digest
+only if the owner later finds that volume too high.
 
 ---
 
@@ -514,12 +523,12 @@ Each phase is deployable and reversible on its own.
 
 | Risk | Effect | Handling |
 |---|---|---|
-| Teacher can see `unpaid: true/false`, `phone`, `inviteEmail`, `inviteToken` on their own students in the browser's dev tools | Rules cannot hide single fields. No amounts are exposed. An invite token could be used to register as that student before the student does | Accept `unpaid` and `phone` (teachers need the phone). **Recommended:** stop exposing `inviteToken` to teachers by moving invite tokens to a server-only `invites/{token}` collection. Small change, `index.js:978–1050, 1276–1282` |
+| Teacher can see `unpaid: true/false`, `phone`, `inviteEmail`, `inviteToken` on their own students in the browser's dev tools | Rules cannot hide single fields. No amounts are exposed. The invite token exists only until the student registers; registration clears it (`index.js:1042`). Until then, anyone holding it can create that student's login with any email (`index.js:1024–1048`) and use the app as that student; the real student then sees "This invite has already been used" | Accept `unpaid` and `phone` (teachers need the phone). Invite token: **low risk**, because the teacher already sees that student's data and misuse becomes visible at once. Optional: move tokens to a server-only `invites/{token}` collection (`index.js:978–1050, 1276–1282`) |
 | Group lessons carry `groupMembers` names (`index.js:521, 642`) | A teacher sees classmates' names on a group lesson | Same as students today; accept |
 | Restamp misses a path | A teacher loses or keeps access wrongly | All writers go through `accessFor` / `restampStudent`; the backfill report (step 3) can be re-run as a nightly check |
 | `watchLessonsByStatus("done")` has no date limit (`data.js:41`) | Reads every done lesson ever, on every tutor start. Cost grows forever | Unrelated to this plan; flagged. Add a date bound when touching `data.js` |
 | `get()` read cost | ~1 extra read per listener/query evaluation | Check billing after Phase 1 (section 3) |
-| Duplicate routes `GET /my/referral` and `GET /referrals` (`index.js:1056/1091`, `1067/1102`) | Express uses the first; the second is dead code | Unrelated; remove when editing that area |
+| Duplicate routes `GET /my/referral` and `GET /referrals` (`index.js:1056/1091`, `1067/1102`) | Express uses the first. The two copies are identical (checked), so this is dead code, not a bug | Unrelated; remove when editing that area |
 
 ---
 
@@ -552,7 +561,7 @@ Each phase is deployable and reversible on its own.
    real co-owner who should see money.
 3. **D9: groups taught by a set teacher, as in 4.4.** Recommended yes.
 4. **D10: cover.** Recommended: data now, UI later.
-5. **Invite tokens off the student document** (section 13). Recommended yes, in Phase 2.
+5. **Invite tokens off the student document** (section 13). Low risk (checked 17 Dec). Optional; do it only if Phase 2 has room.
 
 ---
 
