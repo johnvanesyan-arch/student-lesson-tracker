@@ -1,6 +1,6 @@
 import { api, logout } from "./api.js";
-import { watchStudents, watchLessons, watchNotifications, historyForStudent, fetchLessonsRange, watchLessonsByStatus, fetchScheduledForStudent, watchPackageStarts } from "./data.js";
-import { esc, toDate, startOfDay, sameDay, dayLabel, monthLabel, fmtTime, fmtDate, fmtDateTime, fmtRelative, openModal, showFormError, toast, confirmAction, plural, toLocalInput, isOffline, runOutDate, daysUntil, fmtDateInZone } from "./util.js";
+import { watchStudents, watchLessons, watchNotifications, historyForStudent, fetchLessonsRange, watchLessonsByStatus, fetchScheduledForStudent, watchPackageStarts, setViewer } from "./data.js";
+import { esc, toDate, startOfDay, sameDay, dayLabel, monthLabel, fmtTime, fmtDate, fmtDateTime, fmtRelative, openModal as baseOpenModal, showFormError, toast, confirmAction, plural, toLocalInput, isOffline, runOutDate, daysUntil, fmtDateInZone } from "./util.js";
 import { headerHtml, handlePushAction, openNotifications, offlineBarHtml, updateOfflineBar, clearOfflineData } from "./views_common.js";
 import { handleInstallAction } from "./install.js";
 import { saveCache, readCache } from "./offline-cache.js";
@@ -14,17 +14,69 @@ const LOG_LABEL = { start: "Package started", lesson: "Lesson done", package: "N
 let activeTutorCleanup = null;
 let activeDocClick = null;
 
+// What only the owner (role "tutor") can do: money, packages, accounts, the school's timetable
+// and staff (PLAN section 8.2). For a teacher these controls are taken out of every screen
+// and dialog, and their clicks are ignored. The server refuses them in any case.
+const OWNER_ACTS = ["add-student", "edit-student", "package", "adjust", "archive-student", "restore-student",
+  "delete-lesson", "skip-date", "restore-date", "toggle-paid", "pay-all", "record-payment", "edit-payment", "export",
+  "add-group", "group-edit", "group-package", "group-delete", "archive-group", "restore-group", "settings"];
+const OWNER_ONLY = OWNER_ACTS.map((a) => '[data-act="' + a + '"]')
+  .concat(["[data-owner-only]", "[data-delete]", "[data-reset-password]", "[data-invite]", "[data-pay-box]",
+    "[data-add-member]", "[data-remove-member]", "[data-delete-group]", "[data-save-call]"]).join(",");
+
 export async function renderTutor(root, user, boot) {
   if (activeTutorCleanup) {
     try { activeTutorCleanup(); } catch (e) { /* already gone */ }
     activeTutorCleanup = null;
+  }
+  // The owner is role "tutor"; a teacher sees only their own students and lessons.
+  const owner = user.role !== "teacher";
+  setViewer({ role: user.role, uid: user.uid, orgId: user.orgId });
+
+  function stripOwnerOnly(el) {
+    if (owner || !el) return;
+    el.querySelectorAll(OWNER_ONLY).forEach((n) => n.remove());
+  }
+
+  function openModal(options) {
+    const modal = baseOpenModal(options);
+    stripOwnerOnly(modal.dialog);
+    return modal;
+  }
+
+  // Whether this user may act on a lesson (PLAN section 4.4): a group lesson belongs to the
+  // group's teachers, an individual lesson to the student's own teachers and active cover.
+  function coverActive(s) {
+    const now = Date.now();
+    return (Array.isArray(s && s.cover) ? s.cover : []).some((c) => {
+      const until = c && toDate(c.until);
+      return c && c.uid === user.uid && until && until.getTime() > now;
+    });
+  }
+
+  function teachesStudent(s) {
+    if (owner) return true;
+    return !!s && ((Array.isArray(s.teachers) && s.teachers.indexOf(user.uid) !== -1) || coverActive(s));
+  }
+
+  function teachesGroup(groupId) {
+    if (owner) return true;
+    const g = state.groups.find((x) => x.id === groupId);
+    return !!(g && g.teaching);
+  }
+
+  function mayAct(lesson) {
+    if (owner) return true;
+    if (!lesson) return false;
+    if (lesson.group) return teachesGroup(lesson.group);
+    return teachesStudent(studentOf(lesson));
   }
   const state = {
     tab: "students", students: [], lessons: [], doneLessons: [], scheduledLessons: [], notifications: [], search: "",
     calMonth: monthStart(new Date()), calDay: "", calView: "calendar", calLessons: [],
     weekStart: mondayOf(new Date()), weekLessons: [],
     reportMonth: monthStart(new Date()), reportLessons: [],
-    payments: [], moneyLoaded: false, currency: "AED", timezone: "", packageStarts: {}, referrals: [], unmarked: [], unmarkedLoaded: false, cacheUsed: false, archivedView: { students: false, groups: false },
+    payments: [], moneyLoaded: false, staff: [], staffLoaded: false, currency: "AED", timezone: "", packageStarts: {}, referrals: [], unmarked: [], unmarkedLoaded: false, cacheUsed: false, archivedView: { students: false, groups: false },
     groups: [], groupsLoaded: false
   };
   const unsubs = [];
@@ -35,7 +87,7 @@ export async function renderTutor(root, user, boot) {
 
   // Most changes arrive through the live listeners. Lessons outside that window are reloaded for the open month.
   function load() {
-    loadReferrals();
+    if (owner) loadReferrals();
     loadUnmarked();
     if (state.tab === "schedule") {
       if (state.calView === "week") loadWeek();
@@ -47,7 +99,11 @@ export async function renderTutor(root, user, boot) {
     }
   }
 
+  // The time zone is school-wide. It is set from the owner's device only when none is set
+  // yet; after that it changes only on purpose, so a device in another zone cannot move
+  // every reminder.
   function sendTimezone() {
+    if (!owner || state.timezone) return;
     try {
       const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
       if (timezone) api("POST", "/api/settings/timezone", { timezone: timezone }).catch(() => {});
@@ -108,9 +164,11 @@ export async function renderTutor(root, user, boot) {
       render();
     }));
     started = true;
-    sendTimezone();
     loadSettings();
-    loadMoney();
+    if (owner) {
+      loadMoney();
+      loadStaff();
+    }
     loadGroups();
   }
 
@@ -119,6 +177,7 @@ export async function renderTutor(root, user, boot) {
       const res = await api("GET", "/api/settings");
       state.currency = res.currency || "AED";
       state.timezone = res.timezone || "";
+      sendTimezone();
       render();
     } catch (e) {
       // keep the default
@@ -135,6 +194,34 @@ export async function renderTutor(root, user, boot) {
       state.moneyLoaded = true;
     }
     render();
+  }
+
+  // Staff accounts, for the teacher pickers in the student and group forms.
+  async function loadStaff() {
+    try {
+      state.staff = (await api("GET", "/api/tutors")).tutors || [];
+      state.staffLoaded = true;
+    } catch (e) {
+      state.staff = [];
+    }
+  }
+
+  // Checkboxes to choose teachers. Shown only to the owner, and only once the staff list has
+  // loaded, so a failed load can never clear the teachers that are set.
+  function teacherPickerHtml(label, selected, help) {
+    if (!owner || !state.staffLoaded) return "";
+    const chosen = Array.isArray(selected) ? selected : [];
+    const teachers = state.staff.filter((t) => t.role === "teacher" || chosen.indexOf(t.uid) !== -1);
+    if (!teachers.length) return "";
+    return '<div class="field" data-teacher-picker><label>' + esc(label) + '</label><div class="member-pick">' +
+      teachers.map((t) => '<label class="check"><input type="checkbox" data-teacher value="' + esc(t.uid) + '"' +
+        (chosen.indexOf(t.uid) !== -1 ? " checked" : "") + "> <span>" + esc(t.name || t.email) + "</span></label>").join("") +
+      '</div><div class="help">' + esc(help) + "</div></div>";
+  }
+
+  function readTeacherPicker(form) {
+    if (!form.querySelector("[data-teacher-picker]")) return undefined;
+    return Array.from(form.querySelectorAll("[data-teacher]:checked")).map((el) => el.value);
   }
 
   // Groups are read through the server, like payments and settings.
@@ -442,6 +529,7 @@ export async function renderTutor(root, user, boot) {
     html += "</div>";
 
     root.innerHTML = html;
+    stripOwnerOnly(root);
     updateOfflineBar();
 
     if (wasSearch) {
@@ -506,6 +594,9 @@ export async function renderTutor(root, user, boot) {
       }
     }
 
+    if (!state.students.length && !owner) {
+      return html + '<div class="empty"><h2>No students are assigned to you yet</h2><p>When the owner adds you as a student\'s teacher, the student appears here.</p></div>';
+    }
     if (!state.students.length) {
       return html + '<div class="empty"><h2>No students yet</h2><p>Add your first student with their package and weekly lesson times.</p>' +
         '<button class="btn primary" data-act="add-student">+ Add student</button></div>';
@@ -618,7 +709,8 @@ export async function renderTutor(root, user, boot) {
       hint +
       over +
       '<div class="card-actions">' +
-        '<button class="btn small primary" data-act="lesson-done" data-id="' + s.id + '">Lesson done</button>' +
+        (teachesStudent(s) || groupsOf(s.id).some((g) => teachesGroup(g.id))
+          ? '<button class="btn small primary" data-act="lesson-done" data-id="' + s.id + '">Lesson done</button>' : "") +
         '<button class="btn small" data-act="package" data-id="' + s.id + '">New package</button>' +
         '<button class="btn small ghost" data-act="adjust" data-id="' + s.id + '">Adjust</button>' +
         '<button class="btn small ghost" data-act="details" data-id="' + s.id + '">Details</button>' +
@@ -655,18 +747,19 @@ export async function renderTutor(root, user, boot) {
     const s = studentOf(lesson);
     const past = start && start.getTime() < Date.now();
     const canAct = lesson.status === "scheduled";
+    const mine = mayAct(lesson);
     return '<div class="row' + (past ? " past" : "") + (lesson.status === "done" ? " done" : "") + '">' +
       '<div class="time">' + esc(fmtTime(start)) + "</div>" +
       '<div class="row-main"><div class="row-title">' + esc(s ? s.name : "Unknown student") + "</div>" +
         '<div class="row-sub">' + lesson.duration + " min" + (lesson.note ? " · " + esc(lesson.note) : "") + "</div></div>" +
       statusBadge(lesson) + requestBadge(lesson) + countedBadge(lesson) +
-      '<div class="row-actions">' +
+      '<div class="row-actions">' + (!mine ? "" :
         (canAct ? '<button class="btn small primary" data-act="lesson-done-id" data-id="' + lesson.id + '">Done</button>' : "") +
         (lesson.status === "done" ? '<button class="btn small ghost" data-act="undo-done" data-id="' + lesson.id + '">Undo</button>' : "") +
         (lesson.status === "cancelled" ? '<button class="btn small ghost" data-act="restore-lesson" data-id="' + lesson.id + '">Restore</button>' : "") +
         '<button class="btn small ghost" data-act="edit-lesson" data-id="' + lesson.id + '">Edit</button>' +
         (canAct ? '<button class="btn small ghost" data-act="cancel-lesson" data-id="' + lesson.id + '">Cancel</button>' : "") +
-        '<button class="btn small ghost" data-act="delete-lesson" data-id="' + lesson.id + '">Delete</button>' +
+        '<button class="btn small ghost" data-act="delete-lesson" data-id="' + lesson.id + '">Delete</button>') +
       "</div></div>";
   }
 
@@ -679,6 +772,7 @@ export async function renderTutor(root, user, boot) {
       : "";
     const badge = isDone ? '<span class="badge ok">Done</span>' : isCancelled ? '<span class="badge muted">Cancelled</span>' : "";
     let actions = "";
+    if (!mayAct(lesson)) return '<div class="member-line' + (isDone ? " done" : "") + '"><span class="member-name">' + esc(s ? s.name : "Unknown student") + "</span>" + badge + notice + "</div>";
     if (lesson.status === "scheduled") {
       actions += '<button class="btn small primary" data-act="lesson-done-id" data-id="' + lesson.id + '">Done</button>';
       actions += '<button class="btn small ghost" data-act="cancel-lesson" data-id="' + lesson.id + '">Cancel</button>';
@@ -708,6 +802,7 @@ export async function renderTutor(root, user, boot) {
     actions += '<button class="btn small ghost" data-act="group-note"' + attr + ">Note</button>";
     if (scheduled) actions += '<button class="btn small ghost" data-act="group-cancel"' + attr + ">Cancel lesson</button>";
     actions += '<button class="btn small ghost" data-act="group-delete"' + attr + ">Delete</button>";
+    if (!teachesGroup(item.group)) actions = "";
     return '<div class="row group-row' + (past ? " past" : "") + '">' +
       '<div class="time">' + esc(fmtTime(start)) + "</div>" +
       '<div class="row-main"><div class="row-title">' + esc(item.groupName) +
@@ -766,7 +861,7 @@ export async function renderTutor(root, user, boot) {
       '<div class="card-actions">' +
         '<button class="btn small primary" data-act="group-details" data-id="' + g.id + '">Details</button>' +
         '<button class="btn small" data-act="group-package" data-id="' + g.id + '">New package</button>' +
-        '<button class="btn small" data-act="group-links" data-id="' + g.id + '">Link and materials</button>' +
+        (teachesGroup(g.id) ? '<button class="btn small" data-act="group-links" data-id="' + g.id + '">Link and materials</button>' : "") +
         '<button class="btn small ghost" data-act="group-edit" data-id="' + g.id + '">Edit</button>' +
         (g.archived
           ? '<button class="btn small ghost" data-act="restore-group" data-id="' + g.id + '">Restore</button>'
@@ -1136,11 +1231,11 @@ export async function renderTutor(root, user, boot) {
     html += '<div class="stats">' +
       stat(totalDone, plural(totalDone, "Lesson taught", "Lessons taught"), "") +
       stat(totalCancelled, plural(totalCancelled, "Lesson cancelled", "Lessons cancelled"), "") +
-      stat(state.moneyLoaded ? (anyPrice ? money(income) : "No prices yet") : "…", "Paid in " + esc(monthLabel(month)), "") +
-      stat(state.moneyLoaded ? (anyPrice ? money(unpaidTotal) : (unpaid.length ? "No prices yet" : "All paid")) : "…", plural(unpaid.length, "Package not paid", "Packages not paid"), unpaid.length ? "warn" : "") +
+      (!owner ? "" : stat(state.moneyLoaded ? (anyPrice ? money(income) : "No prices yet") : "…", "Paid in " + esc(monthLabel(month)), "") +
+      stat(state.moneyLoaded ? (anyPrice ? money(unpaidTotal) : (unpaid.length ? "No prices yet" : "All paid")) : "…", plural(unpaid.length, "Package not paid", "Packages not paid"), unpaid.length ? "warn" : "")) +
       "</div>";
 
-    html += '<div class="section-head" style="margin-top:20px"><h2>Money to collect</h2></div>' + moneyToCollectHtml();
+    if (owner) html += '<div class="section-head" style="margin-top:20px"><h2>Money to collect</h2></div>' + moneyToCollectHtml();
 
     html += '<div class="section-head" style="margin-top:8px"><h2>Lessons in ' + esc(monthLabel(month)) + "</h2></div>";
     html += rows.length
@@ -1149,7 +1244,7 @@ export async function renderTutor(root, user, boot) {
         "</tbody></table></div>"
       : '<div class="empty"><p>No lessons in this month.</p></div>';
 
-    html += '<div class="section-head" style="margin-top:20px"><h2>Payments</h2></div>' + paymentsHtml("");
+    if (owner) html += '<div class="section-head" style="margin-top:20px"><h2>Payments</h2></div>' + paymentsHtml("");
     return html;
   }
 
@@ -1321,7 +1416,8 @@ export async function renderTutor(root, user, boot) {
           '<div class="field"><label for="fPaid">Payment</label><select id="fPaid"><option value="0">Not paid yet</option><option value="1">Already paid</option></select></div>' +
         "</div>") +
       '<div class="field"><label for="fNote">Notes</label><textarea id="fNote" maxlength="300">' + esc(s.note || "") + "</textarea></div>" +
-      '<label class="check"><input type="checkbox" id="fPaused"' + (s.paused ? " checked" : "") + "> <span>Paused — no new lessons are booked, and the student is told their lessons are on hold</span></label>";
+      '<label class="check"><input type="checkbox" id="fPaused"' + (s.paused ? " checked" : "") + "> <span>Paused — no new lessons are booked, and the student is told their lessons are on hold</span></label>" +
+      teacherPickerHtml("Teachers", s.teachers, "A teacher sees only the students they are chosen for. With nobody chosen, only you teach this student.");
 
     const modal = openModal({
       title: student ? "Edit " + student.name : "Add student",
@@ -1350,6 +1446,8 @@ export async function renderTutor(root, user, boot) {
           paused: form.querySelector("#fPaused").checked,
           slots: slots
         };
+        const teachers = readTeacherPicker(form);
+        if (teachers !== undefined) payload.teachers = teachers;
         if (!student) {
           payload.amount = form.querySelector("#fPrice").value;
           payload.paid = form.querySelector("#fPaid").value === "1";
@@ -1495,9 +1593,9 @@ export async function renderTutor(root, user, boot) {
       ? '<p class="hint">This student has an account and can see their lessons.</p>' +
         '<div class="btn-row"><button type="button" class="btn small" data-message>Send a message</button>' +
         '<button type="button" class="btn small ghost" data-reset-password>Reset password</button></div>'
-      : '<p class="hint">No account yet. Create an invite link and send it to the student.</p>' +
+      : '<p class="hint">No account yet.' + (owner ? " Create an invite link and send it to the student." : "") + "</p>" +
         '<button type="button" class="btn small" data-invite>Create invite link</button>' +
-        '<div id="inviteBox" hidden><div class="share"><input id="inviteUrl" readonly><button type="button" class="btn small" data-copy>Copy</button></div></div>';
+        '<div id="inviteBox" hidden data-owner-only><div class="share"><input id="inviteUrl" readonly><button type="button" class="btn small" data-copy>Copy</button></div></div>';
 
     const body =
       '<div style="margin-bottom:12px">' + (s.paused ? '<span class="badge paused">Paused</span>' : '<span class="badge ' + c.status + '">' + LABEL[c.status] + "</span>") +
@@ -1539,8 +1637,9 @@ export async function renderTutor(root, user, boot) {
           }).join("") + "</tbody></table></div>"
         : '<p class="hint">No history yet.</p>') +
       '<div class="section-title">Links and materials</div>' + personalLinksHtml(s) +
-      '<div class="section-title" style="margin-top:20px">Payments</div><div data-pay-box="' + s.id + '">' + paymentsHtml(s.id) + "</div>" +
-      '<div class="btn-row" style="margin-top:10px"><button type="button" class="btn small" data-act="record-payment" data-id="' + s.id + '">Record a payment</button></div>';
+      (!owner ? "" :
+        '<div class="section-title" style="margin-top:20px">Payments</div><div data-pay-box="' + s.id + '">' + paymentsHtml(s.id) + "</div>" +
+        '<div class="btn-row" style="margin-top:10px"><button type="button" class="btn small" data-act="record-payment" data-id="' + s.id + '">Record a payment</button></div>');
 
     const modal = openModal({
       title: s.name,
@@ -1741,7 +1840,7 @@ export async function renderTutor(root, user, boot) {
       start = new Date(p[0], p[1] - 1, p[2], 17, 0, 0, 0);
     }
     const current = editing ? studentOf(lesson) : null;
-    const options = state.students.map((s) =>
+    const options = state.students.filter((s) => (current && current.id === s.id) || teachesStudent(s)).map((s) =>
       '<option value="' + s.id + '"' + (current && current.id === s.id ? " selected" : "") + ">" + esc(s.name) + "</option>"
     ).join("");
     const body =
@@ -1756,9 +1855,9 @@ export async function renderTutor(root, user, boot) {
       "</div>" +
       '<div class="field"><label for="lNote">Note</label><textarea id="lNote" maxlength="300">' + esc(editing ? lesson.note || "" : "") + "</textarea></div>" +
       (editing
-        ? '<label class="check"><input type="checkbox" id="lCounted"' + (lesson.alreadyCounted ? " checked" : "") + "> <span>Already counted in the package</span></label>"
-        : '<label class="check"><input type="checkbox" id="lCounted"> <span>Already counted in the package</span></label>' +
-          '<p class="hint">Tick it when the lesson was taken off the package before you set the student up. Marking it done then keeps the lesson count as it is.</p>');
+        ? '<label class="check" data-owner-only><input type="checkbox" id="lCounted"' + (lesson.alreadyCounted ? " checked" : "") + "> <span>Already counted in the package</span></label>"
+        : '<label class="check" data-owner-only><input type="checkbox" id="lCounted"> <span>Already counted in the package</span></label>' +
+          '<p class="hint" data-owner-only>Tick it when the lesson was taken off the package before you set the student up. Marking it done then keeps the lesson count as it is.</p>');
 
     const modal = openModal({
       title: editing ? "Edit lesson" : "Add lesson",
@@ -1775,12 +1874,12 @@ export async function renderTutor(root, user, boot) {
         };
         if (editing) {
           payload.status = form.querySelector("#lStatus").value;
-          payload.alreadyCounted = !!form.querySelector("#lCounted") && form.querySelector("#lCounted").checked;
+          if (form.querySelector("#lCounted")) payload.alreadyCounted = form.querySelector("#lCounted").checked;
           await api("PATCH", "/api/lessons/" + lesson.id, payload);
           toast("Lesson updated");
         } else {
           payload.studentId = form.querySelector("#lStudent").value;
-          payload.alreadyCounted = !!form.querySelector("#lCounted") && form.querySelector("#lCounted").checked;
+          if (form.querySelector("#lCounted")) payload.alreadyCounted = form.querySelector("#lCounted").checked;
           const res = await sendWithClash((allowClash) => api("POST", "/api/lessons", Object.assign({ allowClash: allowClash }, payload)));
           if (!res) return;
           toast("Lesson added");
@@ -1888,16 +1987,16 @@ export async function renderTutor(root, user, boot) {
       '<div class="section-title">Money</div>' +
       field("setCurrency", "Currency shown next to prices", "text", state.currency, 'maxlength="8"') +
       '<div class="btn-row" style="margin-bottom:4px"><button type="button" class="btn small" data-save-currency>Save currency</button></div>' +
-      '<div class="section-title">Tutor accounts</div>' +
-      '<p class="hint" style="margin-bottom:10px">Every tutor sees the same students and lessons and gets the same notifications.</p>' +
+      '<div class="section-title">Staff accounts</div>' +
+      '<p class="hint" style="margin-bottom:10px">Each teacher sees only their own students. Choose a student\'s teachers in the student form, and a group\'s teacher in the group form.</p>' +
       '<div class="panel" style="margin-bottom:12px">' +
         tutors.map((t) => '<div class="row"><div class="row-main"><div class="row-title">' + esc(t.name) + (t.self ? " (you)" : "") + "</div>" +
-          '<div class="row-sub">' + esc(t.email) + "</div></div>" +
+          '<div class="row-sub">' + esc(t.email) + (t.role === "teacher" ? " · teacher" : " · owner") + "</div></div>" +
           (t.self ? "" : '<button type="button" class="btn small danger" data-remove-tutor="' + esc(t.uid) + '">Remove</button>') + "</div>").join("") +
       "</div>" +
       '<div class="row2">' + field("tName", "Name", "text", "") + field("tEmail", "Email", "email", "") + "</div>" +
       field("tPassword", "Password (8+ characters)", "password", "") +
-      '<div class="btn-row"><button type="button" class="btn small primary" data-add-tutor>Add tutor</button></div>';
+      '<div class="btn-row"><button type="button" class="btn small primary" data-add-tutor>Add teacher</button></div>';
 
     const modal = openModal({ title: "Settings", body: body, cancelLabel: "Close", wide: true });
     modal.dialog.addEventListener("click", async (e) => {
@@ -1923,7 +2022,8 @@ export async function renderTutor(root, user, boot) {
             email: modal.form.querySelector("#tEmail").value.trim(),
             password: modal.form.querySelector("#tPassword").value
           });
-          toast("Tutor added");
+          toast("Teacher added");
+          loadStaff();
           modal.close();
           openSettings();
         } catch (err) {
@@ -1932,11 +2032,12 @@ export async function renderTutor(root, user, boot) {
         }
       } else if (remove) {
         const uid = remove.getAttribute("data-remove-tutor");
-        if (!confirmAction("Remove this tutor account? They will no longer be able to sign in.")) return;
+        if (!confirmAction("Remove this account? They will no longer be able to sign in, and they are taken off every student and group they teach.")) return;
         remove.disabled = true;
         try {
           await api("DELETE", "/api/tutors/" + uid);
-          toast("Tutor removed");
+          toast("Account removed");
+          loadStaff();
           modal.close();
           openSettings();
         } catch (err) {
@@ -1971,7 +2072,8 @@ export async function renderTutor(root, user, boot) {
             : '<p class="hint">Add a student first.</p>') +
           '</div><div class="help">You can add or remove students later.</div></div>') +
       '<div class="field"><label for="gNote">Notes</label><textarea id="gNote" maxlength="300">' + esc(g.note || "") + "</textarea></div>" +
-      (group ? '<label class="check"><input type="checkbox" id="gPaused"' + (g.paused ? " checked" : "") + "> <span>Paused — no new group lessons are created</span></label>" : "");
+      (group ? '<label class="check"><input type="checkbox" id="gPaused"' + (g.paused ? " checked" : "") + "> <span>Paused — no new group lessons are created</span></label>" : "") +
+      teacherPickerHtml("Teacher", g.teachers, "The group's teachers run its lessons and see its students. With nobody chosen, only you teach this group.");
 
     const modal = openModal({
       title: group ? "Edit " + group.name : "New group",
@@ -1993,6 +2095,8 @@ export async function renderTutor(root, user, boot) {
           slots: slots,
           maxSize: form.querySelector("#gMax").value
         };
+        const groupTeachers = readTeacherPicker(form);
+        if (groupTeachers !== undefined) payload.teachers = groupTeachers;
         if (group) {
           payload.paused = form.querySelector("#gPaused").checked;
           const before = JSON.stringify((group.slots || []).map((x) => ({ day: Number(x.day), time: x.time, duration: Number(x.duration) || 60 })));
@@ -2053,10 +2157,10 @@ export async function renderTutor(root, user, boot) {
             '<div class="row-actions"><button type="button" class="btn small ghost" data-remove-member="' + m.id + '">Remove</button></div></div>').join("") + "</div>"
         : '<p class="hint">No students in this group yet.</p>') +
       (candidates.length
-        ? '<div class="row2"><div class="field"><label for="addMember">Add a student</label><select id="addMember">' +
+        ? '<div class="row2" data-owner-only><div class="field"><label for="addMember">Add a student</label><select id="addMember">' +
           candidates.map((s) => '<option value="' + s.id + '">' + esc(s.name) + "</option>").join("") + "</select></div>" +
           '<div class="field"><label>&nbsp;</label><button type="button" class="btn small primary" data-add-member' + (full ? " disabled" : "") + ">Add to group</button></div></div>"
-        : '<p class="hint">Every student is already in this group.</p>') +
+        : '<p class="hint" data-owner-only>Every student is already in this group.</p>') +
       (full ? '<p class="hint">This group is full (' + g.maxSize + " students at most).</p>" : "") +
       (differ ? '<p class="hint">Students have different numbers of lessons left — that is normal after absences.</p>' : "") +
       '<p class="hint" style="margin-top:12px">Removing a student takes away their future group lessons only. The lessons they have left stay with them.</p>';
@@ -2120,7 +2224,7 @@ export async function renderTutor(root, user, boot) {
     }
     const body =
       '<div class="section-title">Video call link</div>' +
-      field("gCall", "Link", "text", g.callUrl || "", 'placeholder="https://zoom.us/j/..."') +
+      field("gCall", "Link", "text", g.callUrl || "", 'placeholder="https://zoom.us/j/..."' + (owner ? "" : " readonly")) +
       '<div class="btn-row" style="margin-bottom:6px"><button type="button" class="btn small" data-save-call>Save link</button>' +
         (g.callUrl ? '<a class="btn small ghost" href="' + esc(g.callUrl) + '" target="_blank" rel="noopener noreferrer">Open the call</a>' : "") + "</div>" +
       '<div class="help" style="margin-bottom:6px">Students see a Join button in their app. Everyone in the group is told when the link changes.</div>' +
@@ -2258,6 +2362,7 @@ export async function renderTutor(root, user, boot) {
     if (!btn) return;
     const act = btn.getAttribute("data-act");
     const id = btn.getAttribute("data-id");
+    if (!owner && OWNER_ACTS.indexOf(act) !== -1) return;
 
     if (act === "tab") {
       state.tab = btn.getAttribute("data-tab");

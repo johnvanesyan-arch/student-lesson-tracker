@@ -1848,7 +1848,8 @@ app.patch("/lessons/:id", wrap(async (req, res) => {
   if (!me) return;
   const lesson = await staffLesson(me, req.params.id, res);
   if (!lesson) return;
-  if (!isOwner(me) && req.body.alreadyCounted !== undefined) {
+  // A teacher's form may echo the flag back unchanged; only a change is refused.
+  if (!isOwner(me) && req.body.alreadyCounted !== undefined && !!req.body.alreadyCounted !== !!lesson.alreadyCounted) {
     return res.status(403).json({ error: "Only the owner can change how a lesson counts in the package." });
   }
   const patch = { updatedAt: TS.now() };

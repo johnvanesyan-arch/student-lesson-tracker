@@ -14,6 +14,20 @@ function normalize(snap) {
   return o;
 }
 
+// Who is looking. The owner (role "tutor") reads everything; a teacher reads only
+// documents stamped with their org and their uid. The rules refuse any teacher query
+// without both filters, so every staff query goes through scope().
+let who = { role: "tutor", uid: "", orgId: "" };
+
+export function setViewer(next) {
+  who = { role: next.role || "tutor", uid: next.uid || "", orgId: next.orgId || "" };
+}
+
+function scope() {
+  if (who.role !== "teacher") return [];
+  return [where("orgId", "==", who.orgId), where("teacherIds", "array-contains", who.uid)];
+}
+
 function listen(q, cb) {
   return onSnapshot(q, (snap) => cb(snap.docs.map(normalize)), (err) => {
     console.error("live update failed:", err.message);
@@ -22,7 +36,7 @@ function listen(q, cb) {
 
 export function watchStudents(isTutor, uid, cb) {
   const q = isTutor
-    ? query(collection(db, "students"), orderBy("name"))
+    ? query(collection(db, "students"), ...scope(), orderBy("name"))
     : query(collection(db, "students"), where("user", "==", uid));
   return listen(q, cb);
 }
@@ -33,17 +47,17 @@ export function watchLessons(isTutor, uid, cb) {
   const from = new Date(Date.now() - (isTutor ? 14 : 365) * 86400000);
   const to = new Date(Date.now() + 35 * 86400000);
   const q = isTutor
-    ? query(collection(db, "lessons"), where("start", ">=", from), where("start", "<=", to), orderBy("start"))
+    ? query(collection(db, "lessons"), ...scope(), where("start", ">=", from), where("start", "<=", to), orderBy("start"))
     : query(collection(db, "lessons"), where("user", "==", uid), where("start", ">=", from), orderBy("start"));
   return listen(q, cb);
 }
 
 export function watchLessonsByStatus(status, cb) {
-  return listen(query(collection(db, "lessons"), where("status", "==", status)), cb);
+  return listen(query(collection(db, "lessons"), ...scope(), where("status", "==", status)), cb);
 }
 
 export async function fetchScheduledForStudent(studentId) {
-  const q = query(collection(db, "lessons"), where("student", "==", studentId), where("status", "==", "scheduled"), orderBy("start"), limit(20));
+  const q = query(collection(db, "lessons"), ...scope(), where("student", "==", studentId), where("status", "==", "scheduled"), orderBy("start"), limit(20));
   const snap = await getDocs(q);
   return snap.docs.map(normalize);
 }
@@ -55,7 +69,7 @@ export async function fetchOwnLessonsRange(uid, from, to) {
 }
 
 export async function fetchLessonsRange(from, to) {
-  const q = query(collection(db, "lessons"), where("start", ">=", from), where("start", "<=", to), orderBy("start"));
+  const q = query(collection(db, "lessons"), ...scope(), where("start", ">=", from), where("start", "<=", to), orderBy("start"));
   const snap = await getDocs(q);
   return snap.docs.map(normalize);
 }
@@ -72,7 +86,7 @@ export function watchHistory(uid, cb) {
 
 // Every package ever added, so the tutor view can tell where a student's current package began.
 export function watchPackageStarts(cb) {
-  const q = query(collection(db, "history"), where("type", "in", ["package", "start"]));
+  const q = query(collection(db, "history"), ...scope(), where("type", "in", ["package", "start"]));
   return listen(q, cb);
 }
 
@@ -83,7 +97,7 @@ export function watchOwnHistory(uid, cb) {
 }
 
 export async function historyForStudent(studentId) {
-  const q = query(collection(db, "history"), where("student", "==", studentId), orderBy("createdAt", "desc"), limit(100));
+  const q = query(collection(db, "history"), ...scope(), where("student", "==", studentId), orderBy("createdAt", "desc"), limit(100));
   const snap = await getDocs(q);
   return snap.docs.map(normalize);
 }

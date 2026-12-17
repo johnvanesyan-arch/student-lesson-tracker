@@ -163,6 +163,7 @@ test("lesson edits: own lesson yes; package flag owner-only; other lessons refus
   assert.equal((await call("tA", "PATCH", "/lessons/lA_own", { note: "good" })).status, 200);
   assert.equal((await get("lessons/lA_own")).note, "good");
   assert.equal((await call("tA", "PATCH", "/lessons/lA_own", { alreadyCounted: true })).status, 403);
+  assert.equal((await call("tA", "PATCH", "/lessons/lA_own", { note: "again", alreadyCounted: false })).status, 200); // unchanged flag, as the form sends it
   assert.equal((await call("tA", "PATCH", "/lessons/lA_group", { note: "x" })).status, 403);
   assert.equal((await call("tA", "PATCH", "/lessons/lB", { note: "x" })).status, 404);
   assert.equal((await call("tA", "POST", "/lessons/lB/undo-done", {})).status, 404);

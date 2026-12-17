@@ -1,4 +1,30 @@
 rules_version = '2';
+
+// ---------------------------------------------------------------------------
+// Multi-teacher rules (Phase 1 of docs/multi-teacher/PLAN.md), adopted 17 Dec 2026.
+// Same text as docs/multi-teacher/firestore.rules.proposed apart from this header.
+// Tested by docs/multi-teacher/tests/rules.test.mjs (RULES_FILE=../../../firestore.rules).
+//
+// What changes compared with the live file:
+//   * students / lessons / history: a new read path for role "teacher", limited
+//     to documents of the teacher's own org that list the teacher in teacherIds.
+//   * users: a teacher reads only their own profile (the owner still reads all).
+//   Nothing else. Every client write stays blocked, exactly as today: all changes
+//   go through the API (Cloud Functions, Admin SDK), which does its own checks.
+//
+// Deliberately NOT changed in Phase 1:
+//   * The owner ("tutor") is not yet limited to their org. Today's client asks
+//     for all students / lessons / history without an orgId filter, and rules
+//     are not filters: an org check here would make those queries fail and lock
+//     the owner out. The org check for the owner is added in Phase 4, after the
+//     new client (which filters by orgId) has replaced the old one everywhere.
+//
+// Role and org are read from users/{uid} with get(), as the live rules already
+// do. A change of role (for example removing a teacher) therefore takes effect on
+// the next request, with no token refresh. get() of the caller's own profile is
+// the same document on every evaluation, so it counts once per request.
+// ---------------------------------------------------------------------------
+
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -6,9 +32,23 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function me() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    // "tutor" is the owner of the school: sees everything.
     function isTutor() {
-      return signedIn() &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'tutor';
+      return signedIn() && me().role == 'tutor';
+    }
+
+    // A teacher sees a document only when it is in the teacher's org AND lists
+    // the teacher. The org check matters once there is more than one org: a uid
+    // in another org's document must never open it.
+    function isAssignedTeacher(data) {
+      return signedIn()
+        && me().role == 'teacher'
+        && data.orgId == me().orgId
+        && data.teacherIds.hasAny([request.auth.uid]);
     }
 
     function isMine(data) {
@@ -23,17 +63,17 @@ service cloud.firestore {
 
     // All changes go through Cloud Functions, so clients may only read.
     match /students/{id} {
-      allow read: if isTutor() || isMine(resource.data);
+      allow read: if isTutor() || isAssignedTeacher(resource.data) || isMine(resource.data);
       allow write: if false;
     }
 
     match /lessons/{id} {
-      allow read: if isTutor() || isMine(resource.data);
+      allow read: if isTutor() || isAssignedTeacher(resource.data) || isMine(resource.data);
       allow write: if false;
     }
 
     match /history/{id} {
-      allow read: if isTutor() || isMine(resource.data);
+      allow read: if isTutor() || isAssignedTeacher(resource.data) || isMine(resource.data);
       allow write: if false;
     }
 
@@ -53,5 +93,8 @@ service cloud.firestore {
     match /config/{doc} {
       allow read, write: if false;
     }
+
+    // orgs, payments, groups, groupPosts, skips, referrals: no rule, so closed.
+    // The client reads them only through the API.
   }
 }

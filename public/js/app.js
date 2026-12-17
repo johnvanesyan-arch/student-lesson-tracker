@@ -104,7 +104,8 @@ export async function boot() {
       // Notifications are only a extra. If they cannot be set up straight away, the
       // app carries on without them instead of holding up the screen.
       await Promise.race([initPush().catch(() => null), wait(2500)]);
-      if (user.role === "tutor") await renderTutor(root, user, boot);
+      // The owner ("tutor") and teachers share the staff screen; it adapts to the role.
+      if (user.role === "tutor" || user.role === "teacher") await renderTutor(root, user, boot);
       else await renderStudent(root, user, boot);
       clearWatchdog();
       return;

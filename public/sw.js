@@ -1,4 +1,4 @@
-const CACHE = "lesson-app-v2";
+const CACHE = "lesson-app-v3";
 const SHELL = [
   "/", "/index.html", "/css/app.css", "/manifest.webmanifest",
   "/js/app.js", "/js/api.js", "/js/data.js", "/js/firebase.js", "/js/push.js", "/js/util.js",

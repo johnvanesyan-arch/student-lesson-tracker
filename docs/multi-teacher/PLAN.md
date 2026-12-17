@@ -461,6 +461,12 @@ Built as planned in 8.1–8.5, with these additions found while building:
    and every group's `teachers`, then restamps.
 5. **Not changed:** the group call link stays owner-only (8.2). Possible follow-up if group teachers need it.
 
+6. **Lesson edit and "already counted".** The lesson form always sent the flag, so every teacher edit
+   would have been refused. The server now refuses only a change to it; the client hides it from teachers.
+
+The client side (sections 6 and 10) is built too; see `RUNBOOK-phase2.md` for deploy order, checks and
+behaviour changes (notably: the time zone is sent only when none is set yet).
+
 Tested on the emulators: `functions/test/phase2.test.js` (19 tests; 32 with Phase 0). A mutation check
 (each rule broken in turn: visibility, per-lesson action, notification targeting, clash scoping, cover
 expiry) made at least one test fail every time.

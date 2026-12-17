@@ -7,7 +7,7 @@ import { installButtonHtml } from "./install.js";
 
 export function headerHtml(user, unread) {
   return '<header class="topbar"><div class="topbar-inner">' +
-    '<div class="brand"><h1>Lesson App</h1><span class="role">' + esc(user.role === "tutor" ? "Tutor" : "Student") + "</span></div>" +
+    '<div class="brand"><h1>Lesson App</h1><span class="role">' + esc(user.role === "tutor" ? "Tutor" : user.role === "teacher" ? "Teacher" : "Student") + "</span></div>" +
     '<div class="top-actions">' +
       installButtonHtml() +
       pushButtonHtml() +
