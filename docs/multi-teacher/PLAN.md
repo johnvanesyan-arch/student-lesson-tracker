@@ -160,7 +160,7 @@ users/{uid}
 students/{id}
   orgId: string                 // NEW
   teachers: string[]            // NEW. Permanent teachers, set by the owner
-  primaryTeacher: string        // NEW. First of teachers; for display and default sorting
+  // (no primaryTeacher field: the first entry of teachers is the main teacher. Changed in Phase 0, 17 Dec)
   cover: [{ uid, until }]       // NEW. Temporary cover, see section 11
   teacherIds: string[]          // NEW. COMPUTED by the server, never edited by hand:
                                 //   teachers  ∪  active cover uids  ∪  teachers of every group the student is in
@@ -203,7 +203,9 @@ required, or teachers see an incomplete schedule.
 
 **A group class is taught by a teacher (or a fixed set) chosen on the group** (`groups/{id}.teachers`),
 not inherited from the members' individual teachers. The owner picks it in the group form. A group saved
-without one gets the owner, which is also what the backfill sets for existing groups. A student in teacher B's group whose individual teacher is A
+without one has `teachers: []`: only the owner (who sees everything by role) runs it. The backfill sets
+the same for existing groups. (Changed in Phase 0, 17 Dec: an empty list instead of listing the owner,
+because the owner's access comes from the role, and listing them would make them a "teacher" in notifications.) A student in teacher B's group whose individual teacher is A
 then has `teacherIds = [A, B]`. Both see all of that student's lessons. That is reasonable: the student
 is a student of both, and A needs to see B's group times to avoid clashes.
 
@@ -423,7 +425,9 @@ yet, and change it only from Settings.
   `generateForGroup` (`:654`), `POST /lessons` (`:1576`) and `addHistory` (`:259`) spread it into every
   new document.
 - `POST /students` and invite sign-up (`:1010`) set `orgId`, `teachers`, `teacherIds`.
-- `addPayment`, skips, groups, group posts, referrals: add `orgId`.
+- `addPayment`, groups, group posts, referrals: add `orgId`. **Skips are not stamped by the server**
+  (`addSkip` and the skip-date paths only have a student id; stamping would cost an extra read per skip).
+  The rules never read skips, so `orgId` there matters only for SaaS export; re-run the backfill before Phase 4.
 - `restampStudent(id)` (section 4.2) after every change to who may see a student.
 
 ### 8.4 Staff accounts
@@ -524,9 +528,11 @@ Each phase is deployable and reversible on its own.
    permissions.
 3. Run the backfill: a one-off admin script, idempotent, safe to re-run.
    - create `orgs/{orgId}`; set `orgId` on every user;
-   - every student: `orgId`, `teachers: [ownerUid]`, `primaryTeacher: ownerUid`, `teacherIds` via `accessFor`;
+   - every student: `orgId`, `teachers: []` and `cover: []` where missing (existing lists kept), `teacherIds` computed;
    - every lesson and history entry: `orgId` and the student's `teacherIds`;
-   - groups: `orgId`, `teachers: [ownerUid]`; payments, skips, posts, referrals: `orgId`.
+   - groups: `orgId`, `teachers: []` where missing; payments, skips, posts, referrals: `orgId`.
+   - **Built 17 Dec:** `functions/scripts/backfill-org.js`. Dry run by default; `--apply` to write.
+     Tested in `functions/test/phase0.test.js`.
    - At the end it reports counts of documents still missing `orgId` or `teacherIds`. That count must be 0.
    - Roles stay as they are. Converting the extra tutors now would cut them off at once: the app still
      running in Phase 0 sends anyone who is not `tutor` to the student screen (`app.js:107`), and the

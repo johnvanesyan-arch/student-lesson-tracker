@@ -5,6 +5,7 @@ const { getFirestore, Timestamp } = require("firebase-admin/firestore");
 const { getAuth } = require("firebase-admin/auth");
 const express = require("express");
 const webpush = require("web-push");
+const { accessFields, orgField, newStudentFields } = require("./lib/access");
 
 const adminApp = initializeApp();
 // This project's Firestore database has the ID "default" (not "(default)").
@@ -256,7 +257,7 @@ async function getLesson(id) {
 }
 
 async function addHistory(student, type, delta, after, note) {
-  await db.collection("history").add({
+  await db.collection("history").add(Object.assign({
     student: student.id,
     user: student.user || "",
     type: type,
@@ -264,7 +265,7 @@ async function addHistory(student, type, delta, after, note) {
     after: after,
     note: note || "",
     createdAt: TS.now()
-  });
+  }, accessFields(student)));
 }
 
 /* ---------- skipped weekly times ---------- */
@@ -315,7 +316,7 @@ async function clearSkips(studentId) {
 
 /* ---------- payments ---------- */
 async function addPayment(student, size, amount, paid, note) {
-  await db.collection("payments").add({
+  await db.collection("payments").add(Object.assign({
     student: student.id,
     user: student.user || "",
     size: size,
@@ -324,7 +325,7 @@ async function addPayment(student, size, amount, paid, note) {
     paidAt: paid ? TS.now() : null,
     note: cleanText(note, 200),
     createdAt: TS.now()
-  });
+  }, orgField(student)));
 }
 
 // The student record carries a summary of whether anything is still unpaid,
@@ -384,7 +385,7 @@ async function generateForStudent(student, timeZone) {
     if (made >= allowed) break;
     if (have.has(c.dt.getTime())) continue;
     have.add(c.dt.getTime()); // the same day and time is never created twice
-    batch.set(db.collection("lessons").doc(), {
+    batch.set(db.collection("lessons").doc(), Object.assign({
       student: student.id,
       user: student.user || "",
       source: "weekly",
@@ -398,7 +399,7 @@ async function generateForStudent(student, timeZone) {
       requestStatus: "",
       createdAt: TS.now(),
       updatedAt: TS.now()
-    });
+    }, accessFields(student)));
     made += 1;
   }
   if (made) await batch.commit();
@@ -651,6 +652,7 @@ async function generateForGroup(group, map, timeZone, onlyStudentId) {
         createdAt: TS.now(),
         updatedAt: TS.now()
       };
+      Object.assign(data, accessFields(student));
       ops.push((batch) => batch.set(db.collection("lessons").doc(), data));
       made += 1;
     }
@@ -838,7 +840,8 @@ async function authUser(req) {
     uid: decoded.uid,
     email: decoded.email || "",
     name: profile.name || "",
-    role: profile.role || "student"
+    role: profile.role || "student",
+    orgId: profile.orgId || ""
   };
 }
 
@@ -1007,14 +1010,14 @@ app.post("/invite/:token/register", wrap(async (req, res) => {
     } catch (e) {
       return res.status(400).json({ error: "Could not create the account. That email may already be registered." });
     }
-    const ref = await db.collection("students").add({
+    const ref = await db.collection("students").add(Object.assign({
       user: newUser.uid, inviteToken: "", inviteEmail: newEmail, name: newName, note: "",
       bought: 0, packageSize: 0, remaining: 0, perWeek: 0, threshold: 2, paused: false,
       slots: [], phone: "", referralCode: randomToken(), referredBy: referrer.id,
       createdAt: TS.now(), updatedAt: TS.now()
-    });
-    await db.collection("users").doc(newUser.uid).set({ name: newName, email: newEmail, role: "student", createdAt: TS.now() });
-    await db.collection("referrals").add({ referrer: referrer.id, newStudent: ref.id, code: req.params.token, bonus: false, createdAt: TS.now() });
+    }, newStudentFields(referrer.orgId)));
+    await db.collection("users").doc(newUser.uid).set(Object.assign({ name: newName, email: newEmail, role: "student", createdAt: TS.now() }, orgField(referrer)));
+    await db.collection("referrals").add(Object.assign({ referrer: referrer.id, newStudent: ref.id, code: req.params.token, bonus: false, createdAt: TS.now() }, orgField(referrer)));
     if (referrer.user) {
       await notifyUser(referrer.user, { type: "referral", title: "Your friend signed up", body: newName + " joined through your link. You get a free lesson when they buy a package of " + REFERRAL_MIN_PACKAGE + " lessons or more." });
     }
@@ -1038,7 +1041,7 @@ app.post("/invite/:token/register", wrap(async (req, res) => {
   }
 
   const batch = db.batch();
-  batch.set(db.collection("users").doc(user.uid), { name: name, email: email, role: "student", createdAt: TS.now() });
+  batch.set(db.collection("users").doc(user.uid), Object.assign({ name: name, email: email, role: "student", createdAt: TS.now() }, orgField(student)));
   batch.update(db.collection("students").doc(student.id), { user: user.uid, inviteToken: "", updatedAt: TS.now() });
   for (const coll of ["lessons", "history"]) {
     const rows = await db.collection(coll).where("student", "==", student.id).get();
@@ -1155,7 +1158,8 @@ function readStudentBody(body) {
 }
 
 app.post("/students", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireTutor(req, res);
+  if (!me) return;
   const parsed = readStudentBody(req.body);
   if (parsed.error) return res.status(400).json({ error: parsed.error });
   const price = parseMoney(req.body.amount);
@@ -1168,8 +1172,9 @@ app.post("/students", wrap(async (req, res) => {
       }
     }
   }
-  const ref = await db.collection("students").add(Object.assign({ user: "", inviteToken: "", createdAt: TS.now(), updatedAt: TS.now() }, parsed.value));
-  const student = Object.assign({ id: ref.id }, parsed.value, { user: "" });
+  const access = newStudentFields(me.orgId);
+  const ref = await db.collection("students").add(Object.assign({ user: "", inviteToken: "", createdAt: TS.now(), updatedAt: TS.now() }, parsed.value, access));
+  const student = Object.assign({ id: ref.id }, parsed.value, access, { user: "" });
   await addHistory(student, "start", student.remaining, student.remaining, "Package of " + student.bought + " lessons");
   await addPayment(student, student.bought, price.value, !!req.body.paid, "First package");
   await refreshUnpaid(student.id);
@@ -1573,7 +1578,7 @@ app.post("/lessons", wrap(async (req, res) => {
     }
   }
 
-  const ref = await db.collection("lessons").add({
+  const ref = await db.collection("lessons").add(Object.assign({
     student: student.id,
     user: student.user || "",
     source: "manual",
@@ -1588,7 +1593,7 @@ app.post("/lessons", wrap(async (req, res) => {
     requestStatus: "",
     createdAt: TS.now(),
     updatedAt: TS.now()
-  });
+  }, accessFields(student)));
   if (student.user) {
     await notifyUser(student.user, { type: "schedule", title: "New lesson scheduled", body: whenText(start, await appTimezone()) });
   }
@@ -1926,7 +1931,8 @@ app.get("/groups", wrap(async (req, res) => {
 }));
 
 app.post("/groups", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireTutor(req, res);
+  if (!me) return;
   const parsed = readGroupBody(req.body);
   if (parsed.error) return res.status(400).json({ error: parsed.error });
   const members = await validMemberIds(req.body.members);
@@ -1941,7 +1947,7 @@ app.post("/groups", wrap(async (req, res) => {
       }
     }
   }
-  const ref = await db.collection("groups").add(Object.assign({ members: members, createdAt: TS.now(), updatedAt: TS.now() }, parsed.value));
+  const ref = await db.collection("groups").add(Object.assign({ members: members, teachers: [], createdAt: TS.now(), updatedAt: TS.now() }, parsed.value, orgField(me)));
   const group = await getGroup(ref.id);
   const map = await studentsMap();
   await generateForGroup(group, map, await appTimezone());
@@ -2322,13 +2328,13 @@ app.post("/groups/:id/posts", wrap(async (req, res) => {
   const url = cleanUrl(req.body.url);
   if (!url) return res.status(400).json({ error: "The link must start with http:// or https://." });
 
-  const ref = await db.collection("groupPosts").add({
+  const ref = await db.collection("groupPosts").add(Object.assign({
     group: group.id,
     title: title,
     url: url,
     note: cleanText(req.body.note, 300),
     createdAt: TS.now()
-  });
+  }, orgField(group)));
   const map = await studentsMap();
   for (const id of (Array.isArray(group.members) ? group.members : [])) {
     const student = map[id];
@@ -2632,7 +2638,8 @@ app.get("/tutors", wrap(async (req, res) => {
 }));
 
 app.post("/tutors", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireTutor(req, res);
+  if (!me) return;
   const name = cleanText(req.body.name, 80);
   const email = cleanText(req.body.email, 120).toLowerCase();
   const password = String(req.body.password || "");
@@ -2644,7 +2651,7 @@ app.post("/tutors", wrap(async (req, res) => {
   } catch (e) {
     return res.status(400).json({ error: "Could not create the account. Is that email already used?" });
   }
-  await db.collection("users").doc(user.uid).set({ name: name, email: email, role: "tutor", createdAt: TS.now() });
+  await db.collection("users").doc(user.uid).set(Object.assign({ name: name, email: email, role: "tutor", createdAt: TS.now() }, orgField(me)));
   res.status(201).json({ ok: true, uid: user.uid });
 }));
 
