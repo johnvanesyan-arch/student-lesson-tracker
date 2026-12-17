@@ -112,6 +112,9 @@ export async function renderTutor(root, user, boot) {
     loadSettings();
     loadMoney();
     loadGroups();
+    // Lessons that were never marked are looked up right away, so the warning in the Today panel
+    // is there when the page opens and not only after the first action.
+    loadUnmarked();
   }
 
   async function loadSettings() {
@@ -418,8 +421,10 @@ export async function renderTutor(root, user, boot) {
     const week = displayItems(upcoming().filter((l) => toDate(l.start).getTime() < Date.now() + 7 * 86400000)).length;
     const lessonsLeft = activeStudents.reduce((sum, s) => sum + compute(s).remaining, 0);
 
-    let html = headerHtml(user, unread) + offlineBarHtml();
+    let html = headerHtml(user, unread, '<button class="btn ghost small" data-act="settings">Settings</button>') + offlineBarHtml();
     html += '<div class="wrap">';
+    // The day's lessons come first on the home tab: marking them done is the most frequent job.
+    if (state.tab === "students") html += todayPanelHtml();
     html += alertsHtml(pending);
     html += '<div class="stats">' +
       stat(activeStudents.length, plural(activeStudents.length, "Active student", "Active students"), "") +
@@ -493,9 +498,7 @@ export async function renderTutor(root, user, boot) {
     let html = '<div class="section-head"><h2>' + (state.archivedView.students ? "Archived students" : "Students") + '</h2><div class="btn-row">' +
       '<input class="search" id="search" type="search" placeholder="Search students" aria-label="Search students" value="' + esc(state.search) + '">' +
       (archivedCount || state.archivedView.students ? '<button class="btn ghost small" data-act="toggle-archived" data-kind="students">' + (state.archivedView.students ? "Show current students" : "Archived (" + archivedCount + ")") + "</button>" : "") +
-      '<button class="btn ghost" data-act="settings">Settings</button>' +
       '<button class="btn primary" data-act="add-student">+ Add student</button></div></div>';
-    html += todayPanelHtml();
     // Without a connection the copy saved on this device is used.
     if (!state.students.length && !state.cacheUsed) {
       const cached = readCache("tutor");
@@ -527,29 +530,48 @@ export async function renderTutor(root, user, boot) {
     }).sort((a, b) => toDate(a.start) - toDate(b.start));
   }
 
+  // Lessons from days before today that were never marked. They quietly leave the package
+  // count too high, so they are shown even on days without lessons.
+  function unmarkedEarlier() {
+    if (!state.unmarkedLoaded) return [];
+    const today = startOfDay(new Date()).getTime();
+    return state.unmarked.filter((l) => {
+      const d = toDate(l.start);
+      return d && d.getTime() < today;
+    });
+  }
+
+  function unmarkedWarningHtml() {
+    const n = unmarkedEarlier().length;
+    if (!n) return "";
+    return '<div class="warnrow"><span><b>' + n + " " + plural(n, "lesson", "lessons") + " from earlier days " + (n === 1 ? "was" : "were") +
+      " never marked.</b> Package counts may be off.</span>" +
+      '<button class="btn small" data-act="review-unmarked">Review</button></div>';
+  }
+
   // The lessons of the day in one place, so the tutor does not have to hunt through the calendar.
   function todayPanelHtml() {
     const items = displayItems(todayLessons());
     const done = items.filter((it) => it.members.every((l) => l.status === "done")).length;
-    let html = '<div class="panel" style="margin-bottom:16px"><div class="day-head">Today · ' + esc(fmtDate(new Date())) +
-      (items.length ? " · " + done + " of " + items.length + " done" : "") + "</div>";
+    let html = '<div class="panel" style="margin-bottom:16px"><div class="day-head">Today \u00b7 ' + esc(fmtDate(new Date())) +
+      (items.length ? " \u00b7 " + done + " of " + items.length + " done" : "") + "</div>";
+    html += unmarkedWarningHtml();
     if (!items.length) {
       html += '<div class="row"><div class="row-main"><div class="row-sub">No lessons scheduled today.</div></div></div>';
       return html + "</div>";
     }
     html += dayDoneHtml(todayLessons(), dayKey(new Date()));
-    if (state.unmarkedLoaded && state.unmarked.length) {
-      html += '<p class="hint" style="margin-top:8px">' + state.unmarked.length + " " + plural(state.unmarked.length, "lesson", "lessons") +
-        " from earlier days " + (state.unmarked.length === 1 ? "was" : "were") + " never marked. You can clear them in the Schedule tab.</p>";
-    }
     html += items.map((item) => {
       if (item.kind === "group") return groupBlockHtml(item);
       const l = item.lesson;
       const s = studentOf(l);
       const isDone = l.status === "done";
+      const name = s
+        ? '<button type="button" class="namelink" data-act="details" data-id="' + esc(s.id) + '">' + esc(s.name) + "</button>"
+        : "Unknown student";
       return '<div class="row' + (isDone ? " done" : "") + '"><div class="time">' + esc(fmtTime(toDate(l.start))) + "</div>" +
-        '<div class="row-main"><div class="row-title">' + esc(s ? s.name : "Unknown student") + "</div>" +
-        '<div class="row-sub">' + l.duration + " min" + (l.note ? " · " + esc(l.note) : "") + "</div></div>" +
+        '<div class="row-main"><div class="row-title">' + name + "</div>" +
+        '<div class="row-sub">' + l.duration + " min" + (l.note ? " \u00b7 " + esc(l.note) : "") + "</div></div>" +
         statusBadge(l) +
         '<div class="row-actions">' +
           (isDone
@@ -2567,6 +2589,12 @@ export async function renderTutor(root, user, boot) {
       if (item) openGroupNote(item);
     } else if (act === "settings") {
       openSettings();
+    } else if (act === "review-unmarked") {
+      state.tab = "schedule";
+      load();
+      render();
+      const list = root.querySelector(".unmarked-list");
+      if (list) list.scrollIntoView({ behavior: "smooth", block: "start" });
     } else if (act === "week-prev" || act === "week-next" || act === "week-today") {
       if (act === "week-today") state.weekStart = mondayOf(new Date());
       else {

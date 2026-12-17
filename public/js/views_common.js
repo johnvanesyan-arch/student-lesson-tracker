@@ -5,12 +5,13 @@ import { clearCache } from "./offline-cache.js";
 import { push, enablePush, disablePush, pushHelp } from "./push.js";
 import { installButtonHtml } from "./install.js";
 
-export function headerHtml(user, unread) {
+export function headerHtml(user, unread, extraHtml) {
   return '<header class="topbar"><div class="topbar-inner">' +
     '<div class="brand"><h1>Lesson App</h1><span class="role">' + esc(user.role === "tutor" ? "Tutor" : "Student") + "</span></div>" +
     '<div class="top-actions">' +
       installButtonHtml() +
       pushButtonHtml() +
+      (extraHtml || "") +
       '<button class="bell" data-act="bell" aria-label="Notifications">' + bellIcon() +
         '<span class="count"' + (unread ? "" : " hidden") + ">" + unread + "</span></button>" +
       '<button class="btn ghost small" data-act="signout">Sign out</button>' +
