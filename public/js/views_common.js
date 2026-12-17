@@ -25,15 +25,15 @@ export function headerHtml(user, unread, extraHtml) {
     "</div></div></header>";
 }
 
-// The phone menu closes after a choice, when something outside it is tapped, and on Escape.
+// The header menu and the card menus close after a choice, when something outside it is tapped, and on Escape.
 document.addEventListener("click", (e) => {
-  document.querySelectorAll(".hmenu[open]").forEach((menu) => {
-    if (!menu.contains(e.target) || (e.target.closest && e.target.closest(".hmenu-list [data-act]"))) menu.removeAttribute("open");
+  document.querySelectorAll(".hmenu[open], .cardmenu[open]").forEach((menu) => {
+    if (!menu.contains(e.target) || (e.target.closest && e.target.closest(".hmenu-list [data-act], .cardmenu-list [data-act]"))) menu.removeAttribute("open");
   });
 });
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
-  document.querySelectorAll(".hmenu[open]").forEach((menu) => {
+  document.querySelectorAll(".hmenu[open], .cardmenu[open]").forEach((menu) => {
     menu.removeAttribute("open");
     const summary = menu.querySelector("summary");
     if (summary) summary.focus();

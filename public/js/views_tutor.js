@@ -653,16 +653,33 @@ export async function renderTutor(root, user, boot) {
       metricsHtml +
       hint +
       over +
-      '<div class="card-actions">' +
-        '<button class="btn small primary" data-act="lesson-done" data-id="' + s.id + '">Lesson done</button>' +
-        '<button class="btn small" data-act="package" data-id="' + s.id + '">New package</button>' +
-        '<button class="btn small ghost" data-act="adjust" data-id="' + s.id + '">Adjust</button>' +
-        '<button class="btn small ghost" data-act="details" data-id="' + s.id + '">Details</button>' +
-        '<button class="btn small ghost" data-act="edit-student" data-id="' + s.id + '">Edit</button>' +
-        (s.archived
-          ? '<button class="btn small ghost" data-act="restore-student" data-id="' + s.id + '">Restore</button>'
-          : '<button class="btn small ghost" data-act="archive-student" data-id="' + s.id + '">Archive</button>') +
-      "</div></article>";
+      '<div class="card-actions">' + cardActionsHtml(s) + "</div></article>";
+  }
+
+  // A card shows three things: the action this student most likely needs, Details, and a menu
+  // with everything else. A student who needs a package gets "New package" up front; anyone else
+  // gets "Lesson done". Nothing was removed, the rest moved into the menu.
+  function cardActionsHtml(s) {
+    const btn = (act, label, cls) => '<button type="button" class="btn small ' + cls + '" data-act="' + act + '" data-id="' + esc(s.id) + '">' + label + "</button>";
+    const lessonDone = btn("lesson-done", "Lesson done", "ghost");
+    const newPackage = btn("package", "New package", "ghost");
+    const adjust = btn("adjust", "Adjust", "ghost");
+    const edit = btn("edit-student", "Edit", "ghost");
+    let main;
+    let rest;
+    if (s.archived) {
+      main = btn("restore-student", "Restore", "primary");
+      rest = [newPackage, lessonDone, adjust, edit];
+    } else if (needsPackage(s)) {
+      main = btn("package", "New package", "primary");
+      rest = [lessonDone, adjust, edit, btn("archive-student", "Archive", "ghost")];
+    } else {
+      main = btn("lesson-done", "Lesson done", "primary");
+      rest = [newPackage, adjust, edit, btn("archive-student", "Archive", "ghost")];
+    }
+    return main + btn("details", "Details", "") +
+      '<details class="cardmenu"><summary class="btn small ghost" aria-label="More actions for ' + esc(s.name) + '">\u22ef</summary>' +
+      '<div class="cardmenu-list">' + rest.join("") + "</div></details>";
   }
 
   function statusBadge(lesson) {
