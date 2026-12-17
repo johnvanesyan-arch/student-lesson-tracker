@@ -51,7 +51,7 @@ The ones marked **open** need your call (section 15). The rest follow from the c
 | D7 | What a teacher may do through the API | **Decided 17 Dec**: the tables in section 8.2 |
 | D8 | What happens to existing second "tutor" accounts | **Decided 17 Dec**: converted to `teacher`, in Phase 3 (section 12) |
 | D9 | Who teaches a group | **Decided 17 Dec**: a set teacher on each group (section 4.4) |
-| D10 | Cover teachers now or later | **Open**: section 11 |
+| D10 | Cover teachers now or later | **Decided 17 Dec**: data and expiry now, screen later (section 11) |
 
 Not in scope: billing, public signup, a parent portal, payroll.
 
@@ -486,15 +486,26 @@ Hiding is presentation only; the API refuses these actions in any case (section 
 
 ---
 
-## 11. Cover teachers (D10, open)
+## 11. Cover teachers (D10, decided 17 Dec 2026: data now, screen later)
 
 `students/{id}.cover = [{ uid, until }]`, set by the owner. While `until` is in the future, the uid is
 part of `teacherIds` (section 4.1), so the cover teacher sees exactly that student. The scheduler
 removes expired entries within 5 minutes and restamps.
 
-**Recommendation: build the field and the restamp now** (it's part of `accessFor` anyway). **Defer the
-UI** (a "Cover until…" control in the student form) until you first need it. Cost now: about one
-function and one scheduler step.
+**Built in Phase 2:** the `cover` field, its place in `accessFor`, `canActOnLesson` honouring active
+cover (individual lessons only; group lessons stay with the group's teachers, section 4.4), and the
+expiry step in the scheduler.
+
+**Not built yet:** any screen or endpoint to set cover. An endpoint with no screen would be untested
+surface that nobody uses, so it waits for the screen. Until then, `cover` stays empty for every student
+and changes nothing.
+
+**If a substitute is needed before the screen exists:** add the substitute to the student's **Teachers**
+in the student form (D6), and remove them when the regular teacher is back. The effect is the same
+except that nothing expires on its own. Put a reminder in your calendar.
+
+**When the screen is built:** a "Cover" row in the student form (teacher + end date), an owner-only
+`POST /students/:id/cover` that calls `restampStudent`, and acceptance check 10 in section 14.
 
 ---
 
@@ -584,19 +595,19 @@ Each phase is deployable and reversible on its own.
 7. Teacher marks a lesson done: the student's lessons left drop by one, history gets an entry, the student is notified.
 8. A student of teacher A sends a reschedule request: A and the owner get it, teacher B does not.
 9. Owner removes the teacher from a student: the student disappears from the teacher's open app within seconds.
-10. Cover with `until` 10 minutes ahead: the cover teacher sees the student, then stops seeing them at most 5 minutes after expiry.
+10. Cover with `until` 10 minutes ahead: the cover teacher sees the student, then stops seeing them at most 5 minutes after expiry. *Run when the cover screen is built; until then, set `cover` with an admin call on a test student to check the expiry step.*
 11. Teacher logs out: `localStorage` has no `lesson-app-cache-tutor`.
 
 ---
 
-## 15. Open decisions
+## 15. Decisions (all main decisions made 17 Dec 2026)
 
 1. ~~**D7: teacher permissions.**~~ **Decided 17 Dec 2026:** the tables in 8.2 as proposed. Teachers
    may move and add lessons for their own students.
 2. ~~**D8: existing extra "tutor" accounts.**~~ **Decided 17 Dec 2026:** convert all of them to
    `teacher`, one at a time in Phase 3 (section 12, step 12), after their students are assigned.
 3. ~~**D9: groups taught by a set teacher.**~~ **Decided 17 Dec 2026:** yes, chosen on each group; acting on a lesson is checked per lesson (4.4, 8.1).
-4. **D10: cover.** Recommended: data now, UI later.
+4. ~~**D10: cover.**~~ **Decided 17 Dec 2026:** data, access and expiry in Phase 2; screen later (section 11).
 5. **Invite tokens off the student document** (section 13). Low risk (checked 17 Dec). Optional; do it only if Phase 2 has room.
 
 ---
