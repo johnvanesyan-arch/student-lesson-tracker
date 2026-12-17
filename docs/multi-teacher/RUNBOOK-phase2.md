@@ -21,7 +21,11 @@ for you to run; nothing in this branch touches production by itself.
 
 ## Deploy order
 
-Rules first, then functions, then hosting. Each step is safe for the owner on its own:
+Deploying Phase 0 and Phase 2 together from this branch? Follow the combined order at the top of
+`RUNBOOK-phase0.md`: there, functions go out before the backfill, and only rules and hosting are left
+for this runbook.
+
+On its own (Phase 0 already live): rules first, then functions, then hosting. Each step is safe for the owner on its own:
 
 1. Rules:
    ```bash
