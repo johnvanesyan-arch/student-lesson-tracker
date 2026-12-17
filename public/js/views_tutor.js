@@ -1,5 +1,5 @@
 import { api, logout } from "./api.js";
-import { watchStudents, watchLessons, watchNotifications, historyForStudent, fetchLessonsRange, watchLessonsByStatus, fetchScheduledForStudent, watchPackageStarts } from "./data.js";
+import { watchStudents, watchLessons, watchNotifications, historyForStudent, fetchLessonsRange, watchLessonsByStatus, fetchScheduledForStudent, watchPackageStarts, markNotificationRead } from "./data.js";
 import { esc, toDate, startOfDay, sameDay, dayLabel, monthLabel, fmtTime, fmtDate, fmtDateTime, fmtRelative, openModal, showFormError, toast, confirmAction, plural, toLocalInput, isOffline, runOutDate, daysUntil, fmtDateInZone } from "./util.js";
 import { headerHtml, handlePushAction, openNotifications, offlineBarHtml, updateOfflineBar, clearOfflineData } from "./views_common.js";
 import { handleInstallAction } from "./install.js";
@@ -116,6 +116,7 @@ export async function renderTutor(root, user, boot) {
     // Lessons that were never marked are looked up right away, so the warning in the Today panel
     // is there when the page opens and not only after the first action.
     loadUnmarked();
+    loadReferrals();
   }
 
   async function loadSettings() {
@@ -417,6 +418,8 @@ export async function renderTutor(root, user, boot) {
 
     const pending = state.lessons.filter((l) => l.requestStatus === "pending");
     const unread = state.notifications.filter((n) => !n.read).length;
+    // The Inbox counts what is waiting for an answer: open lesson requests and unread messages.
+    const inboxCount = pending.length + unreadMessages().length;
 
     let html = headerHtml(user, unread, '<button class="btn ghost small" data-act="settings">Settings</button>') + offlineBarHtml();
     html += '<div class="wrap">';
@@ -427,8 +430,8 @@ export async function renderTutor(root, user, boot) {
       tabHtml("students", "Students", state.students.filter((s) => !s.archived).length, false) +
       tabHtml("groups", "Groups", state.groups.filter((g) => !g.archived).length, false) +
       tabHtml("schedule", "Schedule", displayItems(upcoming()).length, false) +
-      tabHtml("requests", "Requests", pending.length, pending.length > 0) +
-      tabHtml("reports", "Reports", state.payments.filter((p) => !p.paid).length, state.payments.some((p) => !p.paid)) +
+      tabHtml("requests", "Inbox", inboxCount, inboxCount > 0) +
+      tabHtml("reports", "Money", state.payments.filter((p) => !p.paid).length, state.payments.some((p) => !p.paid)) +
       "</nav>";
     if (state.tab === "students") html += studentsTab();
     else if (state.tab === "groups") html += groupsTab();
@@ -458,6 +461,10 @@ export async function renderTutor(root, user, boot) {
       esc(label) + '<span class="pill' + (hot ? " hot" : "") + '">' + count + "</span></button>";
   }
 
+  function unreadMessages() {
+    return state.notifications.filter((n) => n.type === "message" && !n.read);
+  }
+
   // One row of counts that need the tutor's attention. "Need a package" and "ending soon" open a
   // list of names right here; the others jump to the tab where the work is done.
   function attentionHtml(pending) {
@@ -467,7 +474,7 @@ export async function renderTutor(root, user, boot) {
     const soon = live.filter((s) => compute(s).status === "soon");
     const unpaid = state.moneyLoaded ? state.payments.filter((p) => !p.paid) : [];
     const unpaidTotal = unpaid.reduce((n, p) => n + (Number(p.amount) || 0), 0);
-    const messages = state.notifications.filter((n) => n.type === "message" && !n.read).length;
+    const messages = unreadMessages().length;
 
     const chip = (cls, act, attrs, num, label, expanded) =>
       '<button type="button" class="chipbtn ' + cls + '" data-act="' + act + '" ' + attrs +
@@ -1153,10 +1160,14 @@ export async function renderTutor(root, user, boot) {
     const unpaidTotal = unpaid.reduce((n, p) => n + (Number(p.amount) || 0), 0);
     const anyPrice = state.payments.some((p) => Number(p.amount) > 0);
 
-    let html = '<div class="section-head"><h2>Reports</h2><div class="btn-row">' +
-      '<button class="btn" data-act="export" data-kind="lessons">Download lessons</button>' +
-      '<button class="btn" data-act="export" data-kind="history">Download package history</button>' +
+    // The tab is called Money, so it opens with what is owed, then the month's report, then every payment.
+    let html = '<div class="section-head"><h2>Money to collect</h2><div class="btn-row">' +
       '<button class="btn" data-act="export" data-kind="payments">Download payments</button></div></div>';
+    html += moneyToCollectHtml();
+
+    html += '<div class="section-head" style="margin-top:24px"><h2>Monthly report</h2><div class="btn-row">' +
+      '<button class="btn" data-act="export" data-kind="lessons">Download lessons</button>' +
+      '<button class="btn" data-act="export" data-kind="history">Download package history</button></div></div>';
     html += '<div class="cal-head"><div class="cal-nav">' +
       '<button class="btn small" data-act="report-prev" aria-label="Previous month">&larr;</button>' +
       '<button class="btn small" data-act="report-next" aria-label="Next month">&rarr;</button>' +
@@ -1169,16 +1180,14 @@ export async function renderTutor(root, user, boot) {
       stat(state.moneyLoaded ? (anyPrice ? money(unpaidTotal) : (unpaid.length ? "No prices yet" : "All paid")) : "…", plural(unpaid.length, "Package not paid", "Packages not paid"), unpaid.length ? "warn" : "") +
       "</div>";
 
-    html += '<div class="section-head" style="margin-top:20px"><h2>Money to collect</h2></div>' + moneyToCollectHtml();
-
-    html += '<div class="section-head" style="margin-top:8px"><h2>Lessons in ' + esc(monthLabel(month)) + "</h2></div>";
+    html += '<div class="section-title">Lessons in ' + esc(monthLabel(month)) + "</div>";
     html += rows.length
       ? '<div class="panel"><table class="log"><thead><tr><th>Student</th><th>Group</th><th class="num">Taught</th><th class="num">Cancelled</th><th class="num">Missed</th><th class="num">Still scheduled</th></tr></thead><tbody>' +
         rows.map((r) => "<tr><td>" + esc(r.name) + "</td><td>" + esc(r.groups) + '</td><td class="num">' + r.done + '</td><td class="num">' + r.cancelled + '</td><td class="num">' + r.missed + '</td><td class="num">' + r.scheduled + "</td></tr>").join("") +
         "</tbody></table></div>"
       : '<div class="empty"><p>No lessons in this month.</p></div>';
 
-    html += '<div class="section-head" style="margin-top:20px"><h2>Payments</h2></div>' + paymentsHtml("");
+    html += '<div class="section-head" style="margin-top:24px"><h2>Payments</h2></div>' + paymentsHtml("");
     return html;
   }
 
@@ -1250,48 +1259,40 @@ export async function renderTutor(root, user, boot) {
     render();
   }
 
+  // The Inbox: what is waiting for an answer. Lesson requests first, because they need a decision.
   function requestsTab(pending) {
-    const messages = state.notifications.filter((n) => n.type === "message");
-    let html = '<div class="section-head"><h2>Messages from students</h2></div>';
-    if (!messages.length) {
-      html += '<div class="empty"><p>No messages yet. A student can write to you from their own page.</p></div>';
-    } else {
-      html += '<div class="panel">' + messages.slice(0, 20).map((n) => {
-        const meta = n.meta || {};
-        return '<div class="row"><div class="row-main"><div class="row-title">' + esc(n.title) + "</div>" +
-          (n.body ? '<div class="row-sub">' + esc(n.body) + "</div>" : "") +
-          '<div class="row-sub">' + esc(fmtRelative(n.created)) + "</div></div>" +
-          '<div class="row-actions">' + (meta.studentId ? '<button class="btn small" data-act="reply-message" data-id="' + esc(meta.studentId) + '">Reply</button>' : "") + "</div></div>";
-      }).join("") + "</div>";
-    }
-    const refs = state.referrals || [];
-    html += '<div class="section-head" style="margin-top:20px"><h2>Referrals</h2></div>';
-    if (!refs.length) {
-      html += '<div class="empty"><p>No referrals yet. A student can share their own link to bring a friend.</p></div>';
-    } else {
-      html += '<div class="panel">' + refs.map((r) => {
-        const when = r.createdAt ? fmtRelative(r.createdAt) : "";
-        const what = r.bonus ? '<span class="badge ok">Free lesson given</span>'
-          : r.skipped ? '<span class="badge muted">No bonus left</span>'
-          : '<span class="badge pending">Waiting for a package of 10 lessons or more</span>';
-        return '<div class="row"><div class="row-main"><div class="row-title">' + esc(r.referrer) + " referred " + esc(r.newStudent) + "</div>" +
-          '<div class="row-sub">' + esc(when) + (r.note ? " · " + esc(r.note) : "") + "</div></div>" +
-          '<div class="row-actions">' + what + "</div></div>";
-      }).join("") + "</div>";
-    }
-    html += '<div class="section-head" style="margin-top:20px"><h2>Requests</h2></div>';
+    let html = '<div class="section-head"><h2>Lesson requests</h2></div>';
     if (!pending.length) {
-      return html + '<div class="empty"><h2>No open requests</h2><p>When a student asks to move or cancel a lesson, it appears here for you to approve.</p></div>';
+      html += '<div class="empty"><h2>No open requests</h2><p>When a student asks to move or cancel a lesson, it appears here for you to approve.</p></div>';
+    } else {
+      html += '<div class="panel">' + pending.map((lesson) => {
+        const s = studentOf(lesson);
+        const what = lesson.requestType === "cancel" ? "Cancel this lesson" : "Move to " + fmtDateTime(lesson.requestStart);
+        return '<div class="row"><div class="row-main"><div class="row-title">' + esc(s ? s.name : "Student") + "</div>" +
+          '<div class="row-sub">Currently ' + esc(fmtDateTime(lesson.start)) + " \u00b7 " + esc(what) +
+          (lesson.requestNote ? " \u00b7 \u201c" + esc(lesson.requestNote) + "\u201d" : "") + "</div></div>" +
+          '<div class="row-actions">' +
+            '<button class="btn small primary" data-act="approve" data-id="' + lesson.id + '">Approve</button>' +
+            '<button class="btn small ghost" data-act="decline" data-id="' + lesson.id + '">Decline</button>' +
+          "</div></div>";
+      }).join("") + "</div>";
     }
-    return html + '<div class="panel">' + pending.map((lesson) => {
-      const s = studentOf(lesson);
-      const what = lesson.requestType === "cancel" ? "Cancel this lesson" : "Move to " + fmtDateTime(lesson.requestStart);
-      return '<div class="row"><div class="row-main"><div class="row-title">' + esc(s ? s.name : "Student") + "</div>" +
-        '<div class="row-sub">Currently ' + esc(fmtDateTime(lesson.start)) + " · " + esc(what) +
-        (lesson.requestNote ? " · “" + esc(lesson.requestNote) + "”" : "") + "</div></div>" +
+
+    const messages = state.notifications.filter((n) => n.type === "message");
+    html += '<div class="section-head" style="margin-top:20px"><h2>Messages from students</h2></div>';
+    if (!messages.length) {
+      return html + '<div class="empty"><p>No messages yet. A student can write to you from their own page.</p></div>';
+    }
+    return html + '<div class="panel">' + messages.slice(0, 20).map((n) => {
+      const meta = n.meta || {};
+      const fresh = !n.read;
+      return '<div class="row' + (fresh ? " unread" : "") + '"><div class="row-main"><div class="row-title">' + esc(n.title) +
+          (fresh ? ' <span class="badge accent">New</span>' : "") + "</div>" +
+        (n.body ? '<div class="row-sub">' + esc(n.body) + "</div>" : "") +
+        '<div class="row-sub">' + esc(fmtRelative(n.created)) + "</div></div>" +
         '<div class="row-actions">' +
-          '<button class="btn small primary" data-act="approve" data-id="' + lesson.id + '">Approve</button>' +
-          '<button class="btn small ghost" data-act="decline" data-id="' + lesson.id + '">Decline</button>' +
+          (meta.studentId ? '<button class="btn small primary" data-act="reply-message" data-id="' + esc(meta.studentId) + '" data-notif="' + esc(n.id) + '">Reply</button>' : "") +
+          (fresh ? '<button class="btn small ghost" data-act="mark-read" data-notif="' + esc(n.id) + '">Mark read</button>' : "") +
         "</div></div>";
     }).join("") + "</div>";
   }
@@ -1502,6 +1503,24 @@ export async function renderTutor(root, user, boot) {
     });
   }
 
+  // Who this student referred and who referred them, with what became of each referral.
+  function referralsHtml(studentId) {
+    const refs = state.referrals || [];
+    const by = refs.find((r) => r.newStudentId === studentId) || null;
+    const brought = refs.filter((r) => r.referrerId === studentId);
+    if (!by && !brought.length) return '<p class="hint">No referrals yet.</p>';
+    const status = (r) => r.bonus ? '<span class="badge ok">Free lesson given</span>'
+      : r.skipped ? '<span class="badge muted">No bonus left</span>'
+      : '<span class="badge pending">Waiting for a package of 10 lessons or more</span>';
+    const line = (text, r) => '<div class="row"><div class="row-main"><div class="row-title">' + text + "</div>" +
+      '<div class="row-sub">' + esc(r.createdAt ? fmtRelative(r.createdAt) : "") + (r.note ? " \u00b7 " + esc(r.note) : "") + "</div></div>" +
+      '<div class="row-actions">' + status(r) + "</div></div>";
+    let html = '<div class="panel">';
+    if (by) html += line("Referred by " + esc(by.referrer), by);
+    html += brought.map((r) => line("Referred " + esc(r.newStudent), r)).join("");
+    return html + "</div>";
+  }
+
   async function openDetails(id) {
     const s = byId(id);
     if (!s) return;
@@ -1557,6 +1576,7 @@ export async function renderTutor(root, user, boot) {
         metric(s.inviteEmail || "—", "invite email") +
       "</div>" +
       '<div class="section-title">Student account</div>' + accountHtml +
+      '<div class="section-title">Referrals</div>' + referralsHtml(s.id) +
       '<div class="section-title">Package history</div>' +
       (history.length
         ? '<div class="log-wrap"><table class="log"><thead><tr><th>Date</th><th>Change</th><th>Note</th><th class="num">Left</th></tr></thead><tbody>' +
@@ -2513,7 +2533,18 @@ export async function renderTutor(root, user, boot) {
         btn.disabled = false;
       }
     } else if (act === "reply-message") {
+      // Answering a message also takes it off the unread count.
+      const notif = btn.getAttribute("data-notif");
+      if (notif) markNotificationRead(notif).catch(() => {});
       openMessage(id);
+    } else if (act === "mark-read") {
+      btn.disabled = true;
+      try {
+        await markNotificationRead(btn.getAttribute("data-notif"));
+      } catch (err) {
+        toast("Could not update", "error");
+        btn.disabled = false;
+      }
     } else if (act === "record-payment") {
       openRecordPayment(id);
     } else if (act === "edit-payment") {
