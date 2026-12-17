@@ -543,8 +543,16 @@ form, as first planned, because it is a day-to-day action with its own save, sep
 timetable edits.
 
 The 90-day limit is a choice, not a requirement: longer than that, the person is really one of the
-student's teachers. Not built: covering all of one teacher's students in one go (useful when a
-teacher is away); today that means one Details window per student.
+student's teachers.
+
+**Cover for all of one teacher's students** (built 17 Dec 2026): Settings → Staff accounts → **Cover…**
+next to the absent person. Owner-only `POST /tutors/:uid/cover` with `{ by, until }` adds or extends
+cover on every non-archived student whose own teachers include them, with the same checks as single
+cover; `{ by, end: true }` ends it. Students the substitute already teaches, or that already have 5 cover
+teachers, are skipped and reported. The substitute gets one notification listing the students. **Group
+lessons are not covered** (they belong to the group's teachers, section 4.4); the dialog names the
+absent person's groups so the owner can change the group's teacher in the group form for the time
+being.
 
 ---
 

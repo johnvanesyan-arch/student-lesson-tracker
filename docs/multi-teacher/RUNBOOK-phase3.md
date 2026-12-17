@@ -77,7 +77,8 @@ before they first sign in, so they don't open an empty app.
 
 ## Not covered yet
 
-- **Cover for all of one teacher's students at once:** not built; set cover per student in Details.
+- **Cover for a whole teacher** (Settings → Cover…) covers their own students, not their groups. For a
+  group, change its teacher in the group form while they're away.
 - **Group call link:** owner only. A group's teacher sees it read-only.
 - **Phase 4** (limits the owner to their own org; needed only for SaaS) is separate. Don't start it
   until no device runs the pre-Phase-2 app.

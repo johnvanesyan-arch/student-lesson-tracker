@@ -1765,6 +1765,17 @@ app.delete("/students/:id/materials/:materialId", wrap(async (req, res) => {
 const COVER_MAX_DAYS = 90;
 const COVER_MAX_ENTRIES = 5;
 
+// Why one cover entry cannot be used, or "" when it can. Shared by single and bulk cover.
+function coverEntryError(student, uid, until, now) {
+  if (!uid) return "Choose who covers.";
+  if (!until || until.getTime() <= now) return "The cover must end in the future.";
+  if (until.getTime() > now + COVER_MAX_DAYS * 86400000) {
+    return "Cover can last " + COVER_MAX_DAYS + " days at most. For longer, make them one of the student's teachers.";
+  }
+  if (listHas(student.teachers, uid)) return "That person already teaches " + student.name + ".";
+  return "";
+}
+
 app.post("/students/:id/cover", wrap(async (req, res) => {
   const me = await requireTutor(req, res);
   if (!me) return;
@@ -1779,12 +1790,8 @@ app.post("/students/:id/cover", wrap(async (req, res) => {
   for (const entry of raw) {
     const uid = cleanText(entry && entry.uid, 128);
     const until = toDate(entry && entry.until);
-    if (!uid) return res.status(400).json({ error: "Choose who covers." });
-    if (!until || until.getTime() <= now) return res.status(400).json({ error: "The cover must end in the future." });
-    if (until.getTime() > now + COVER_MAX_DAYS * 86400000) {
-      return res.status(400).json({ error: "Cover can last " + COVER_MAX_DAYS + " days at most. For longer, make them one of the student's teachers." });
-    }
-    if (listHas(student.teachers, uid)) return res.status(400).json({ error: "That person already teaches " + student.name + "." });
+    const problem = coverEntryError(student, uid, until, now);
+    if (problem) return res.status(400).json({ error: problem });
     if (!byUid[uid] || byUid[uid].getTime() < until.getTime()) byUid[uid] = until;
   }
   const valid = await validStaffIds(Object.keys(byUid), student.orgId || me.orgId);
@@ -1806,6 +1813,64 @@ app.post("/students/:id/cover", wrap(async (req, res) => {
     });
   }
   res.json({ cover: cover.map((c) => ({ uid: c.uid, until: iso(c.until) })) });
+}));
+
+// Cover for all of one teacher's own students at once (a teacher away for a while), or end it.
+// Body: { by, until } or { by, end: true }. Only students whose own teachers include :uid; group
+// lessons stay with the group's teachers (PLAN 4.4), so the groups are listed for the owner.
+app.post("/tutors/:uid/cover", wrap(async (req, res) => {
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const absent = req.params.uid;
+  const by = cleanText(req.body.by, 128);
+  const end = req.body.end === true;
+  if (!by) return res.status(400).json({ error: "Choose who covers." });
+  if (by === absent) return res.status(400).json({ error: "Choose someone else to cover." });
+  const until = end ? null : toDate(req.body.until);
+  const now = Date.now();
+  if (!end) {
+    const problem = coverEntryError({ teachers: [], name: "" }, by, until, now);
+    if (problem) return res.status(400).json({ error: problem });
+  }
+  if (!(await validStaffIds([by], me.orgId)).length) return res.status(400).json({ error: "Cover must be a staff account of this school." });
+
+  const snap = await db.collection("students").where("teachers", "array-contains", absent).get();
+  const students = snap.docs.map((d) => Object.assign({ id: d.id }, d.data()))
+    .filter((x) => !me.orgId || !x.orgId || x.orgId === me.orgId)
+    .filter((x) => !x.archived);
+  const changed = [];
+  const skipped = [];
+  for (const st of students) {
+    const current = (Array.isArray(st.cover) ? st.cover : []).filter((c) => c && c.uid);
+    let next;
+    if (end) {
+      next = current.filter((c) => c.uid !== by);
+      if (next.length === current.length) continue;
+    } else {
+      if (listHas(st.teachers, by)) { skipped.push({ id: st.id, name: st.name, reason: "already their teacher" }); continue; }
+      const mine = current.find((c) => c.uid === by);
+      if (mine && toDate(mine.until).getTime() >= until.getTime()) continue; // already covered at least that long
+      next = current.filter((c) => c.uid !== by);
+      if (next.length >= COVER_MAX_ENTRIES) { skipped.push({ id: st.id, name: st.name, reason: "already has " + COVER_MAX_ENTRIES + " cover teachers" }); continue; }
+      next.push({ uid: by, until: TS.fromDate(until) });
+    }
+    await db.collection("students").doc(st.id).update({ cover: next, updatedAt: TS.now() });
+    await restampStudent(st.id);
+    changed.push({ id: st.id, name: st.name });
+  }
+
+  const groupsSnap = await db.collection("groups").where("teachers", "array-contains", absent).get();
+  const groups = groupsSnap.docs.filter((d) => !me.orgId || !d.data().orgId || d.data().orgId === me.orgId)
+    .map((d) => ({ id: d.id, name: d.data().name || "" }));
+
+  if (changed.length) {
+    const timeZone = await appTimezone();
+    await notifyUser(by, end
+      ? { type: "schedule", title: "Your cover has ended", body: changed.length + (changed.length === 1 ? " student is" : " students are") + " back with their teacher." }
+      : { type: "schedule", title: "You are covering " + changed.length + (changed.length === 1 ? " student" : " students"),
+          body: "Until " + whenText(until, timeZone) + ": " + changed.map((x) => x.name).join(", ") + "." });
+  }
+  res.json({ changed: changed, skipped: skipped, groups: groups });
 }));
 
 app.post("/students/:id/link", wrap(async (req, res) => {

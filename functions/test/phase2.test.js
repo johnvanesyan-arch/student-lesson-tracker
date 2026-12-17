@@ -375,3 +375,49 @@ test("cover: owner only, and bad entries are refused without changing anything",
   assert.deepEqual((await get("students/sB")).cover, []);
   assert.deepEqual((await get("students/sB")).teacherIds, ["tB"]);
 });
+
+const coverNotices = async (uid) => (await db.collection("notifications").where("user", "==", uid).get())
+  .docs.filter((d) => /^You are covering/.test(d.data().title)).length;
+
+test("cover all of one teacher's students: own students only, groups listed, one notice, repeat is a no-op, end removes", async () => {
+  const until = new Date(Date.now() + 3 * 86400000).toISOString();
+  // tB already sees sA through the group, but may not act on sA's individual lesson.
+  assert.equal((await call("tB", "PATCH", "/lessons/lA_own", { note: "x" })).status, 403);
+
+  const r = await call("owner", "POST", "/tutors/tA/cover", { by: "tB", until: until });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(r.body.changed.map((x) => x.id), ["sA"]);
+  assert.deepEqual(r.body.groups, []);
+  assert.equal((await call("tB", "PATCH", "/lessons/lA_own", { note: "covering" })).status, 200);
+  assert.equal(await coverNotices("tB"), 1);
+
+  const again = await call("owner", "POST", "/tutors/tA/cover", { by: "tB", until: until });
+  assert.deepEqual(again.body.changed, []);
+  assert.equal(await coverNotices("tB"), 1);
+
+  // The other way round: tB's own student sB goes to tA; tB's group is listed, not covered.
+  const other = await call("owner", "POST", "/tutors/tB/cover", { by: "tA", until: until });
+  assert.deepEqual(other.body.changed.map((x) => x.id), ["sB"]);
+  assert.deepEqual(other.body.groups.map((g) => g.id), ["g"]);
+  assert.equal((await call("tA", "GET", "/students/sB")).status, 200);
+  assert.deepEqual((await get("groups/g")).teachers, ["tB"]);
+
+  const ended = await call("owner", "POST", "/tutors/tA/cover", { by: "tB", end: true });
+  assert.deepEqual(ended.body.changed.map((x) => x.id), ["sA"]);
+  assert.deepEqual((await get("students/sA")).cover, []);
+  assert.equal((await call("tB", "PATCH", "/lessons/lA_own", { note: "late" })).status, 403);
+});
+
+test("cover all: owner only; refuses self-cover, other orgs and bad dates; skips students the substitute already teaches", async () => {
+  const soon = new Date(Date.now() + 86400000).toISOString();
+  assert.equal((await call("tB", "POST", "/tutors/tA/cover", { by: "tB", until: soon })).status, 403);
+  assert.equal((await call("owner", "POST", "/tutors/tA/cover", { by: "tA", until: soon })).status, 400);
+  assert.equal((await call("owner", "POST", "/tutors/tA/cover", { by: "tX", until: soon })).status, 400);
+  assert.equal((await call("owner", "POST", "/tutors/tA/cover", { by: "tB", until: new Date(Date.now() - 1000).toISOString() })).status, 400);
+  assert.equal((await call("owner", "POST", "/tutors/tA/cover", { until: soon })).status, 400);
+  await db.doc("students/sA").update({ teachers: ["tA", "tB"] });
+  const r = await call("owner", "POST", "/tutors/tA/cover", { by: "tB", until: soon });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.changed, []);
+  assert.deepEqual(r.body.skipped.map((x) => x.id), ["sA"]);
+});
