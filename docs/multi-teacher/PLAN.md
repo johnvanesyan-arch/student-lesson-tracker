@@ -1,0 +1,563 @@
+# Multi-teacher scoping: implementation plan (rewrite)
+
+**Status:** plan only. Nothing is built or deployed.
+**Date:** 17 Dec 2026. Replaces the plan of 11 Dec 2026.
+**Goal:** go from "one tutor, or several tutors who all see everything" to "one school owner and N
+teachers, where each teacher sees only their own students". The data is stamped so that a later
+multi-school (SaaS) version is an add-on, not a rewrite.
+
+Evidence labels used below:
+
+| Label | Meaning |
+|---|---|
+| **[code]** | Read in this repository (`functions/index.js`, `public/js/*`, `firestore.rules`), recovered from the live project on 16 Dec 2026 |
+| **[emulator]** | Proved by `tests/rules.test.mjs` against the Firestore emulator |
+| **[assumption]** | My judgement; needs your confirmation |
+| **[unverified]** | Believed true, not tested here; how to check is stated |
+
+---
+
+## 0. What changed from the 11 Dec plan, and why
+
+The 11 Dec plan was written without the server code or the live rules. Both are now in the repo, and
+checking against them changed the design:
+
+| 11 Dec plan | This plan | Reason |
+|---|---|---|
+| Teachers write some fields of `students` / `lessons` directly from the browser | **No client writes at all, as today.** Teachers act through the API | Live rules block every client write to these collections [code: `firestore.rules`]. A direct `status: "done"` write would skip the server's bookkeeping (lessons left, history, notifications). One write path means one place to check |
+| Role and org from Firebase Auth custom claims | **Role and org from `users/{uid}` with `get()`**, as the live rules already do | Takes effect on the next request, with no token refresh step. Removing a teacher cuts access at once [emulator B7]. Claims would keep working for up to an hour after removal |
+| Owner limited to their org from Phase 1 | **Owner org check deferred to Phase 4** | Today's client asks for all students with no `orgId` filter. Rules are not filters, so an org check would refuse those queries and lock you out. The old proposal fails exactly this check [emulator A1 with the old file] |
+| Students identified by a `student` role in claims | **Unchanged: a student reads documents where `user == uid`** | Existing students have no claims. The old proposal locked them out [emulator A2 with the old file] |
+| `pushSubscriptions/{uid}/{device}` | **`pushSubscriptions/{uid}/devices/{deviceId}`**, as today | The old path did not match where devices are saved (`data.js:110`). Push would have stopped [emulator A3 with the old file] |
+| `config` readable by staff | **`config` closed, as today** | `config/vapid` holds the push private key [code: `index.js:176`] |
+| Groups store `members: [{student, teacherIds}]` | **`members` stays a list of student ids**; the group gets its own `teachers` list | `array-contains student.id` is used in 6 places [code: `index.js:665, 1226, 1241, 2042, 2062, 2365`] |
+| `teacherIds` + `coverTeacherIds` on every document | **One computed `teacherIds` list** per student, copied onto their lessons and history | One field for the rules to check; the server works out who belongs in it |
+| Teacher-editable fields `notes`, `scheduleNote`, `attended`, `feedback` | Removed | These fields do not exist anywhere in the code [code] |
+
+---
+
+## 1. Decisions
+
+The ones marked **open** need your call (section 15). The rest follow from the code.
+
+| | Decision | Status |
+|---|---|---|
+| D1 | Own school with hired teachers now; SaaS later | Yours (11 Dec) |
+| D2 | Every document gets an `orgId` now (multi-tenant-ready data) | Yours (11 Dec) |
+| D3 | Client reads through the rules, client writes only through the API | Follows from the live design |
+| D4 | Role and org come from `users/{uid}`, not from claims | Recommended, see section 3 |
+| D5 | Money is owner-only | Recommended (11 Dec). One leftover exposure is described in section 13 |
+| D6 | A student can have several teachers | Recommended (11 Dec) |
+| D7 | What a teacher may do through the API | **Open**: proposed list in section 8 |
+| D8 | What happens to existing second "tutor" accounts | **Open**: section 12, step 0 |
+| D9 | Who teaches a group | **Open**: assumption in section 4.4 |
+| D10 | Cover teachers now or later | **Open**: section 11 |
+
+Not in scope: billing, public signup, a parent portal, payroll.
+
+---
+
+## 2. Current state (verified in the code)
+
+### 2.1 Roles
+
+| Fact | Where |
+|---|---|
+| `users/{uid}.role` is `"tutor"` or `"student"`; written by the server only | `index.js:930, 1016, 1041, 2647`; rules: `users` write is blocked |
+| The server reads the role from `users/{uid}` on every request; no claims anywhere | `authUser()` at `index.js:819–848` |
+| `requireTutor` lets in `role === "tutor"` and nobody else | `index.js:866` |
+| `POST /api/tutors` creates another account with `role: "tutor"`, i.e. a full co-owner | `index.js:2634–2649` |
+| Routing: `role === "tutor"` gets the tutor screen, anyone else the student screen | `app.js:107` |
+| Settings text: "Every tutor sees the same students and lessons and gets the same notifications." | `views_tutor.js:1892` |
+
+### 2.2 What the client reads directly from Firestore
+
+Only five collections: `users` (own profile), `students`, `lessons`, `history`, `notifications`, plus
+writes to `pushSubscriptions/{uid}/devices/*` and the `read` flag on notifications [code: `data.js`,
+`api.js:137`]. Everything else (`payments`, `groups`, `groupPosts`, `skips`, `referrals`, `config`) is
+only reached through the API.
+
+| `data.js` function | Tutor query today | Used at |
+|---|---|---|
+| `watchStudents` | all students, `orderBy(name)` | `views_tutor.js:67`, `views_student.js:226` |
+| `watchLessons` | all lessons in `[now−14d, now+35d]` | `views_tutor.js:75`, `views_student.js:239` |
+| `watchLessonsByStatus` | all lessons with a status, **no date limit** | `views_tutor.js:84, 88` |
+| `fetchScheduledForStudent` | `student ==`, `status == scheduled` | `views_tutor.js:1645` |
+| `fetchLessonsRange` | all lessons in a range | `views_tutor.js:799, 920, 955, 1031` |
+| `watchPackageStarts` | all history with `type in [package, start]` | `views_tutor.js:92` |
+| `historyForStudent` | `student ==` | `views_tutor.js:1483` |
+| `watchNotifications`, `watchHistory`, `watchOwnHistory`, `fetchOwnLessonsRange` | already `user == uid` | student view and notifications |
+
+### 2.3 Where the server creates documents (every place that must stamp the new fields)
+
+| Collection | Created at | Through |
+|---|---|---|
+| `lessons` | `index.js:387` (weekly), `:654` (group), `:1576` (`POST /lessons`) | `generateForStudent`, `generateForGroup`, the endpoint |
+| `history` | `index.js:259` | `addHistory()`, the only writer |
+| `students` | `index.js:1010` (invite sign-up), `:1171` (`POST /students`) | |
+| `payments` | `index.js:318` | `addPayment()` |
+| `skips` | `index.js:285, 2457, 2467, 2482` | |
+| `groups` | `index.js:1944` | |
+| `groupPosts` | `index.js:2325` | |
+| `notifications` | `index.js:221` | `notifyUser()`, the only writer |
+
+Four writer functions cover lessons and history. That makes copying the access list onto documents
+manageable.
+
+### 2.4 Notifications to staff
+
+`notifyTutors()` (`index.js:236`) sends to every user with `role == "tutor"`. It is called for:
+package running out (`:728`), the upcoming-lessons summary (`:776`), reschedule request (`:1712`),
+request withdrawn (`:1738`), referral (`:1886`), absence notice (`:2298`), student message (`:2394`).
+Targeting is a change to these seven call sites only; no schema change.
+
+### 2.5 Facts that shape the design
+
+1. **Rules are not filters.** A query is allowed only if the rules can prove from the query itself that
+   every possible result is readable. A teacher query must therefore carry
+   `where("orgId","==",org)` and `where("teacherIds","array-contains",uid)` [emulator B5].
+2. **Old app versions keep running for a while.** The service worker (`sw.js`, cache `lesson-app-v2`)
+   serves the cached app. New rules must accept the queries of the app version people already have
+   [emulator A1, A2].
+3. **Student documents carry a little money information:** `unpaid` (true/false), written by
+   `refreshUnpaid` (`index.js:332`). Prices live only in `payments`.
+
+---
+
+## 3. Access model
+
+**One sentence:** a teacher can read a student, lesson or history document when it belongs to their
+org and its `teacherIds` list contains their uid. The server decides who is on that list and copies it
+onto every document of the student.
+
+Why `get()` on the profile instead of claims (D4):
+
+| | `get(users/uid)` (recommended) | Custom claims |
+|---|---|---|
+| Removing or demoting a teacher | Effective on the next request [emulator B7] | Old token keeps working up to 1 hour |
+| Extra machinery | None, the live rules already do this | Set claims on every change, force token refresh on clients, handle stale tokens |
+| Cost | One billed document read per rules evaluation (per query or listener start, not per result) [unverified: Firebase billing docs say reads made by rules are charged; check one day of usage after Phase 1] | None |
+| Limits | Uses 1 of the 10 document accesses a request may make | None |
+
+At the scale of one school the extra read is negligible. Claims become worth it at SaaS scale, where the
+switch is contained: change `me()` in the rules and set claims in the server.
+
+---
+
+## 4. Data model
+
+### 4.1 New fields
+
+```
+orgs/{orgId}                    NEW. Server-only.
+  name, currency, timezone, createdAt
+  // currency + timezone move here from config/app later (SaaS); not needed in Phase 1-3
+
+users/{uid}
+  role: "tutor" | "teacher" | "student"     // "teacher" is new
+  orgId: string                             // NEW, set on staff; on students too (harmless, needed for SaaS)
+
+students/{id}
+  orgId: string                 // NEW
+  teachers: string[]            // NEW. Permanent teachers, set by the owner
+  primaryTeacher: string        // NEW. First of teachers; for display and default sorting
+  cover: [{ uid, until }]       // NEW. Temporary cover, see section 11
+  teacherIds: string[]          // NEW. COMPUTED by the server, never edited by hand:
+                                //   teachers  ∪  active cover uids  ∪  teachers of every group the student is in
+
+groups/{id}
+  orgId: string                 // NEW
+  teachers: string[]            // NEW. Who teaches the group (see 4.4)
+
+lessons/{id}, history/{id}
+  orgId: string                 // NEW
+  teacherIds: string[]          // NEW. Copied from the student's teacherIds
+
+payments, skips, groupPosts, referrals
+  orgId: string                 // NEW. Server-only collections; orgId is for SaaS export/delete only
+```
+
+`notifications` need no change: they are addressed to one `user`, deleted with that user.
+
+### 4.2 Why one computed list
+
+The rules check one field. Every question about *why* a teacher has access (permanent, cover, group)
+is answered by the server in one function, `accessFor(student, groups)`, which returns `teacherIds`.
+When any input changes, the server calls `restampStudent(studentId)`:
+
+1. recompute `teacherIds`,
+2. write it on the student,
+3. write it on every lesson of the student (all statuses; at this scale a few hundred documents per
+   student at most) and every history entry.
+
+Called from: student create and edit (owner changes `teachers`), group create/edit/membership change
+(`index.js:1944, 1978, 2042, 2062`), group delete (`:2013`), cover start and end, and teacher removal.
+
+### 4.3 Documents the backfill misses
+
+A document without `orgId` or `teacherIds` is invisible to teachers and still visible to the owner and
+the student [emulator B4, `sOld`]. Missing data fails closed. The backfill (section 12) is still
+required, or teachers see an incomplete schedule.
+
+### 4.4 Groups [assumption D9]
+
+I assume **a group class is taught by one teacher (or a fixed set), set on the group**, not inherited
+from the members' individual teachers. A student in teacher B's group whose individual teacher is A
+then has `teacherIds = [A, B]`. Both see all of that student's lessons. That is reasonable: the student
+is a student of both, and A needs to see B's group times to avoid clashes.
+
+If instead you want B to see *only* the group lessons, lessons need per-lesson lists and the server
+must stamp individual and group lessons differently. It's possible, but more code; I don't recommend it.
+
+---
+
+## 5. Firestore rules
+
+File: `firestore.rules.proposed` (this folder). Status: **compiles and passes 16 of 16 checks** in
+`tests/rules.test.mjs` against the Firestore emulator (firebase-tools 13.35, 17 Dec 2026).
+
+Difference from the live file, in full:
+
+```diff
++    function me() {
++      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
++    }
++    function isAssignedTeacher(data) {
++      return signedIn() && me().role == 'teacher'
++        && data.orgId == me().orgId
++        && data.teacherIds.hasAny([request.auth.uid]);
++    }
+     students, lessons, history:
+-      allow read: if isTutor() || isMine(resource.data);
++      allow read: if isTutor() || isAssignedTeacher(resource.data) || isMine(resource.data);
+```
+
+(`isTutor()` is rewritten to use `me()`; it means the same thing.) Writes, notifications, push
+subscriptions, `config` and `users` are unchanged. A teacher reads only their own profile, because the
+existing `users` rule only opens other profiles to `isTutor()`.
+
+### 5.1 What the tests prove
+
+| Group | Checks | Result with the new file | Live file | Old (11 Dec) file |
+|---|---|---|---|---|
+| A. The current app keeps working (owner + student queries copied from `data.js`, push, notifications) | A1–A4 | pass | pass | **A1, A2, A3 fail** |
+| B. Teacher isolation (own students only, shared student, wider queries refused, other org refused, removal takes effect at once, no profile = nothing) | B1–B8 | pass | B1–B4, B7 fail (no teacher role yet; expected) | B1–B4, B7 fail (it reads role from claims, which this suite does not set) |
+| C. What stays closed (no client writes, profiles, payments, push keys, other students) | C1–C4 | pass | pass | C2 fails |
+
+The A checks are the ones that matter for a safe deploy. They show the new file accepts every query
+today's app sends.
+
+### 5.2 Phase 4 change (later, not now)
+
+Once every device runs the new client (section 12), the owner is limited to their org:
+
+```diff
+-    function isTutor() { return signedIn() && me().role == 'tutor'; }
++    function isTutor() { return signedIn() && me().role == 'tutor'; }        // keep for users/{uid}
++    function isOrgTutor(data) { return isTutor() && data.orgId == me().orgId; }
+     students, lessons, history:
+-      allow read: if isTutor() || ...
++      allow read: if isOrgTutor(resource.data) || ...
+```
+
+Before that change, add owner-shape checks with the `orgId` filter to the test suite, and update check A1
+to expect the *old* owner queries to fail.
+
+---
+
+## 6. Client changes (`public/js`)
+
+### 6.1 `data.js`: queries by role
+
+The functions take a `who` object, `{ role, uid, orgId }`, instead of the `isTutor` boolean.
+
+| Function | Owner (`tutor`) | Teacher |
+|---|---|---|
+| `watchStudents` | unchanged until Phase 4 | `where(orgId ==) + where(teacherIds array-contains uid) + orderBy(name)` |
+| `watchLessons` | unchanged until Phase 4 | the same two filters + `start` range + `orderBy(start)` |
+| `watchLessonsByStatus` | unchanged until Phase 4 | the same two filters + `where(status ==)` |
+| `fetchLessonsRange` | unchanged until Phase 4 | the same two filters + `start` range |
+| `fetchScheduledForStudent` | unchanged until Phase 4 | the same two filters + `student ==` + `status ==` + `orderBy(start)` |
+| `watchPackageStarts` | unchanged until Phase 4 | the same two filters + `type in [...]` |
+| `historyForStudent` | unchanged until Phase 4 | the same two filters + `student ==` + `orderBy(createdAt desc)` |
+| student functions, notifications, push | unchanged | unchanged |
+
+Every teacher shape above is exercised in tests B1–B3. Write the two filters in **one helper**
+(`scope(who)` returning the `where` clauses), so no teacher query can be written without them.
+
+### 6.2 Other client files
+
+| File | Change |
+|---|---|
+| `api.js:137` `loadProfile` | also return `orgId` from the profile (`users/{uid}` or `/api/me`) |
+| `app.js:107` | `role === "tutor" \|\| role === "teacher"` → staff screen, passing the role |
+| `views_common.js:10` | badge: "Tutor" / "Teacher" / "Student" |
+| `views_tutor.js` | role-aware: see section 10 |
+| `views_student.js` | optional: show the teacher's name |
+| `sw.js` | bump `CACHE` from `lesson-app-v2` to `lesson-app-v3` so devices take the new app promptly |
+| `offline-cache.js` / `views_common.js:38` | no change: `clearOfflineData()` already clears the `tutor` and `student` caches on logout |
+
+What happens if a teacher opens an **old cached app** (a teacher account created before their device
+updated): `app.js:107` sends anyone who isn't `tutor` to the student screen, and the student queries
+(`user == uid`) return nothing. They see an empty student screen, not data [code + emulator A2/C4].
+That's safe, just confusing; it's one more reason to create teacher accounts only in Phase 3.
+
+---
+
+## 7. Indexes
+
+File: `firestore.indexes.proposed.json`: the 6 live indexes plus 6 for teachers:
+
+| Collection | Fields |
+|---|---|
+| students | `orgId ↑`, `teacherIds (array)`, `name ↑` |
+| lessons | `orgId ↑`, `teacherIds (array)`, `start ↑` |
+| lessons | `orgId ↑`, `teacherIds (array)`, `status ↑` |
+| lessons | `orgId ↑`, `teacherIds (array)`, `student ↑`, `status ↑`, `start ↑` |
+| history | `orgId ↑`, `teacherIds (array)`, `type ↑` |
+| history | `orgId ↑`, `teacherIds (array)`, `student ↑`, `createdAt ↓` |
+
+**[unverified]** The emulator does not enforce indexes, so these are the expected definitions, not
+tested ones. Deploy them in Phase 0, then run each teacher query once against production with a test
+teacher in Phase 3. Firestore's error message names any missing index exactly.
+
+Phase 4 (owner org filter) needs 6 more owner-shaped indexes (`orgId` in place of `teacherIds`). Not
+needed before then.
+
+---
+
+## 8. API changes (`functions/index.js`)
+
+### 8.1 Who is calling
+
+`authUser()` (`index.js:819`) already reads the profile; add `orgId` to what it returns. Then:
+
+```js
+// owner: unchanged name and behaviour
+async function requireTutor(req, res)   // role === "tutor"
+// new
+async function requireStaff(req, res)   // role === "tutor" || role === "teacher"
+function canSeeStudent(user, student)   // tutor: same org (once orgs are enforced); teacher: student.teacherIds includes uid
+async function requireStudentAccess(req, res, studentId)   // requireStaff + getStudent + canSeeStudent, else 403/404
+```
+
+Answer **404, not 403**, for a student the teacher may not see, so ids can't be probed.
+
+### 8.2 What a teacher may do: proposed (D7, open)
+
+Rule of thumb: **a teacher runs the lessons of their own students; the owner runs money, packages,
+accounts and the timetable of the school.**
+
+| Teacher may (own students / own groups only) | Endpoints |
+|---|---|
+| See student details | `GET /students/:id` |
+| Mark done / undo | `POST /students/:id/lesson-done`, `POST /lessons/:id/undo-done`, `POST /day/done`, `POST /day/undo` (only their lessons that day) |
+| Lesson note, cancel, restore, move | `PATCH /lessons/:id` |
+| Add an extra lesson | `POST /lessons` |
+| Answer a reschedule request | `POST /lessons/:id/decision` |
+| Group lessons: done, undo, note, cancel, restore | `POST /group-lessons/done`, `/undo`, `PATCH /group-lessons` (groups they teach) |
+| Group posts | `GET/POST/DELETE /groups/:id/posts` (groups they teach) |
+| Materials and call link | `POST/DELETE /students/:id/materials…`, `POST /students/:id/link` |
+| Message the student | `POST /students/:id/notify` |
+| See their groups | `GET /groups` (filtered to groups they teach or that contain their students) |
+| Read settings | `GET /settings` (already open to everyone) |
+
+| Owner only (teacher gets 403) | Endpoints |
+|---|---|
+| Students: create, edit (package, slots, teachers), delete, archive, invite, reset password | `POST/PATCH/DELETE /students…`, `/invite`, `/reset-password` |
+| Packages and money | `/students/:id/package`, `/adjust`, `/payment`, `/payments…`, `/groups/:id/package`, `/export`, `/referrals` |
+| Delete a lesson (as opposed to cancel) | `DELETE /lessons/:id`, `DELETE /group-lessons` |
+| Groups: create, edit, members, delete | `POST/PATCH/DELETE /groups…` |
+| School holidays | `/schedule/skip-date`, `/restore-date` |
+| Staff and settings | `/tutors…`, `POST /settings/*` |
+
+Endpoints for students (`/lessons/:id/request`, `/withdraw`, `/absent`, `/my/*`, `/me/message`) are
+unchanged.
+
+Every endpoint currently guarded by `requireTutor` must be listed in one of these two tables before
+Phase 2 ships. Practical check: `grep -n "requireTutor" functions/index.js` and tick each line.
+
+### 8.3 Stamping
+
+- One function `accessFor(student)` returns `{ orgId, teacherIds }`. `generateForStudent` (`:387`),
+  `generateForGroup` (`:654`), `POST /lessons` (`:1576`) and `addHistory` (`:259`) spread it into every
+  new document.
+- `POST /students` and invite sign-up (`:1010`) set `orgId`, `teachers`, `teacherIds`.
+- `addPayment`, skips, groups, group posts, referrals: add `orgId`.
+- `restampStudent(id)` (section 4.2) after every change to who may see a student.
+
+### 8.4 Staff accounts
+
+- `POST /tutors` creates `role: "teacher"` with the owner's `orgId` (today it creates a co-owner).
+- `DELETE /tutors/:uid`: removes the uid from every student's `teachers` and from every group, restamps,
+  then deletes the account. Refuse to delete the last owner.
+- `GET /tutors` → all staff of the org, with role.
+- Queries `where("role","==","tutor")` at `index.js:237, 890, 904, 2622, 2672` need review: bootstrap
+  still means "is there an owner?"; `notifyTutors` is replaced (section 9).
+
+### 8.5 Scheduler
+
+`runScheduler()` (`index.js:784`) already runs every 5 minutes. Add one step at the start: expire cover
+entries whose `until` has passed and restamp those students (section 11).
+
+---
+
+## 9. Notifications
+
+Replace `notifyTutors(opts)` with `notifyStaff(student, opts, { owner })`: the student's `teacherIds`,
+plus the owner when `owner` is true.
+
+| Event (call site) | Teachers of the student | Owner |
+|---|---|---|
+| Reschedule request (`:1712`), withdrawn (`:1738`) | yes | yes |
+| Absence notice (`:2298`) | yes | yes |
+| Student message (`:2394`) | yes | yes |
+| Package running out (`:728`) | yes | yes |
+| Referral (`:1886`) | no | yes |
+| Upcoming-lessons summary (`:776`) | each teacher gets a summary of **their** lessons | the whole school |
+
+The owner already gets a summary of upcoming lessons (`tutorSummary`, `index.js:738`), not one message
+per lesson. The 11 Dec "daily digest" idea is therefore mostly built. Splitting the summary per teacher
+is the only new part. Decide after a month of real use whether the owner wants fewer notifications.
+
+---
+
+## 10. Staff screen for a teacher (`views_tutor.js`)
+
+Pass the role into `renderTutor`. For a teacher:
+
+- **Hide**: payments loading (`views_tutor.js:130`, the call would get 403), income and "Not paid"
+  badges (`:592, :754, :2052`), Reports money block (`:1122–1140`), export (`:1182`), referrals
+  (`:1216`), currency setting, staff management (`:1883–1938`), student create/edit/delete, package and
+  payment buttons, group create/edit, skip-date.
+- **Keep**: students list, schedule (today/week/month), done/undo, notes, requests, groups they teach,
+  materials, messages.
+- **New, owner only**: a "Teachers" picker in the student form, a "Teacher" picker in the group form,
+  and staff list text: "Each teacher sees only their own students."
+- **Empty state** for a teacher with no students: "No students are assigned to you yet."
+
+Hiding is presentation only; the API refuses these actions in any case (section 8).
+
+---
+
+## 11. Cover teachers (D10, open)
+
+`students/{id}.cover = [{ uid, until }]`, set by the owner. While `until` is in the future, the uid is
+part of `teacherIds` (section 4.1), so the cover teacher sees exactly that student. The scheduler
+removes expired entries within 5 minutes and restamps.
+
+**Recommendation: build the field and the restamp now** (it's part of `accessFor` anyway). **Defer the
+UI** (a "Cover until…" control in the student form) until you first need it. Cost now: about one
+function and one scheduler step.
+
+---
+
+## 12. Rollout
+
+Each phase is deployable and reversible on its own.
+
+**Phase 0: data (nothing visible changes)**
+0. **Decide D8:** list `users` with `role == "tutor"`. Today each of them is a full co-owner. Either keep
+   them as owners, or convert them to `teacher` in step 3. Converting removes their access to money and
+   other students the moment Phase 3 assigns students.
+1. Deploy the new indexes (section 7). Wait until they show *Enabled*.
+2. Deploy server code that **stamps** the new fields on new documents (section 8.3) but changes no
+   permissions.
+3. Run the backfill: a one-off admin script, idempotent, safe to re-run.
+   - create `orgs/{orgId}`; set `orgId` on every user;
+   - every student: `orgId`, `teachers: [ownerUid]`, `primaryTeacher: ownerUid`, `teacherIds` via `accessFor`;
+   - every lesson and history entry: `orgId` and the student's `teacherIds`;
+   - groups: `orgId`, `teachers: [ownerUid]`; payments, skips, posts, referrals: `orgId`.
+   - At the end it reports counts of documents still missing `orgId` or `teacherIds`. That count must be 0.
+4. Rollback: nothing to undo. Extra fields are ignored by the current app.
+
+**Phase 1: rules**
+5. Run `tests/` against `firestore.rules.proposed` (16/16) and diff it against the *live* rules once
+   more (someone may have changed them in the console).
+6. Deploy the rules. Check on a real phone: owner app, a student app, push "Test notification".
+7. Rollback: redeploy `firestore.rules` from this repo.
+
+**Phase 2: server permissions and new client, together**
+8. Server: `requireStaff`, per-endpoint checks (section 8.2), `notifyStaff`, staff accounts as
+   `teacher`, restamping, cover expiry.
+9. Client: sections 6 and 10, `sw.js` cache `v3`.
+10. Deploy functions first, then hosting. The owner experience must be unchanged.
+
+**Phase 3: first real teacher**
+11. Create one teacher via Staff → Add. Assign two students. On the teacher's phone, check every item in
+    section 14 by hand.
+12. Then the rest of the staff.
+
+**Phase 4: owner limited to org (only when you start on SaaS)**
+13. Owner queries get the `orgId` filter, plus the owner-shaped indexes and the rule change in
+    section 5.2. Wait until old cached clients are gone; a check on the `X-Client-Version` header, or two
+    weeks, is a reasonable proxy [assumption].
+
+---
+
+## 13. Risks and remaining exposures
+
+| Risk | Effect | Handling |
+|---|---|---|
+| Teacher can see `unpaid: true/false`, `phone`, `inviteEmail`, `inviteToken` on their own students in the browser's dev tools | Rules cannot hide single fields. No amounts are exposed. An invite token could be used to register as that student before the student does | Accept `unpaid` and `phone` (teachers need the phone). **Recommended:** stop exposing `inviteToken` to teachers by moving invite tokens to a server-only `invites/{token}` collection. Small change, `index.js:978–1050, 1276–1282` |
+| Group lessons carry `groupMembers` names (`index.js:521, 642`) | A teacher sees classmates' names on a group lesson | Same as students today; accept |
+| Restamp misses a path | A teacher loses or keeps access wrongly | All writers go through `accessFor` / `restampStudent`; the backfill report (step 3) can be re-run as a nightly check |
+| `watchLessonsByStatus("done")` has no date limit (`data.js:41`) | Reads every done lesson ever, on every tutor start. Cost grows forever | Unrelated to this plan; flagged. Add a date bound when touching `data.js` |
+| `get()` read cost | ~1 extra read per listener/query evaluation | Check billing after Phase 1 (section 3) |
+| Duplicate routes `GET /my/referral` and `GET /referrals` (`index.js:1056/1091`, `1067/1102`) | Express uses the first; the second is dead code | Unrelated; remove when editing that area |
+
+---
+
+## 14. Acceptance checks
+
+**Automated (run before every rules deploy):** `tests/rules.test.mjs`, 16 checks (section 5.1).
+
+**By hand, Phase 1:**
+1. Owner: students, schedule, reports, payments all load as before.
+2. Student: lessons, history, notifications load; a reschedule request reaches the owner.
+3. Push "Test notification" arrives on both.
+
+**By hand, Phase 3 (teacher phone + owner phone):**
+4. Teacher sees exactly their assigned students, in students, schedule, groups and search.
+5. Teacher sees no payments, prices, "Not paid" badges, export or staff settings.
+6. `GET /api/students/<another teacher's student id>` with the teacher's token returns 404.
+7. Teacher marks a lesson done: the student's lessons left drop by one, history gets an entry, the student is notified.
+8. A student of teacher A sends a reschedule request: A and the owner get it, teacher B does not.
+9. Owner removes the teacher from a student: the student disappears from the teacher's open app within seconds.
+10. Cover with `until` 10 minutes ahead: the cover teacher sees the student, then stops seeing them at most 5 minutes after expiry.
+11. Teacher logs out: `localStorage` has no `lesson-app-cache-tutor`.
+
+---
+
+## 15. Open decisions
+
+1. **D7: teacher permissions.** Recommended: the table in 8.2. Main judgement calls: may a teacher
+   *move* lessons (recommended yes, it's daily work) and *add* extra lessons (recommended yes; they
+   consume the package, but the owner sees them).
+2. **D8: existing extra "tutor" accounts.** Recommended: convert to `teacher` unless that person is a
+   real co-owner who should see money.
+3. **D9: groups taught by a set teacher, as in 4.4.** Recommended yes.
+4. **D10: cover.** Recommended: data now, UI later.
+5. **Invite tokens off the student document** (section 13). Recommended yes, in Phase 2.
+
+---
+
+## 16. SaaS later: what this leaves ready
+
+Already in place after Phase 3: `orgId` on every document, an `orgs` collection, teacher rules that
+check the org, and a server that resolves the caller's org on every request. Still to do: Phase 4
+(owner org filter), signup that creates an org, `bootstrap` per org instead of global (`index.js:889`),
+currency and timezone per org (`config/app` today), billing, and the legal work for holding minors' data.
+Possibly custom claims (section 3).
+
+---
+
+## Appendix: files in this folder
+
+| File | What |
+|---|---|
+| `PLAN.md` | this plan |
+| `firestore.rules.proposed` | Phase 1 rules; tested |
+| `firestore.indexes.proposed.json` | live indexes + 6 teacher indexes; not tested (emulator ignores indexes) |
+| `tests/rules.test.mjs` | 16 emulator checks; `RULES_FILE=…` runs them against another rules file |
+| `tests/README.md`, `tests/package.json`, `tests/firebase.json` | how to run them |
