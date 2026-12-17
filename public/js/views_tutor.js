@@ -866,7 +866,7 @@ export async function renderTutor(root, user, boot) {
         '<div class="card-tags"><span class="badge accent">' + members.length + (g.maxSize ? " / " + g.maxSize : "") + " " + plural(members.length, "student", "students") + "</span>" +
         (g.paused ? '<span class="badge paused">Paused</span>' : "") +
         (g.archived ? '<span class="badge muted">Archived</span>' : "") + "</div></div>" +
-        '<div class="card-badges">' + (g.callUrl ? '<span class="badge ok">Call link set</span>' : '<span class="badge muted">No call link</span>') + "</div></div>" +
+        '<div class="card-badges">' + (g.callUrl ? '<span class="badge ok">Call link set</span>' : '<span class="badge muted">No call link</span>') + coverBadges(g) + "</div></div>" +
       nextHtml +
       '<p class="pkg-line"><span><b>' + esc(slotText(g.slots)) + "</b></span></p>" +
       memberHtml +
@@ -1961,7 +1961,9 @@ export async function renderTutor(root, user, boot) {
     }).join("");
   }
 
-  function coverHtml(s) {
+  // The Cover section of a student's or a group's Details (owner only). `intro` is shown when
+  // nobody is covering.
+  function coverHtml(s, intro) {
     const active = activeCoverOf(s);
     const own = Array.isArray(s.teachers) ? s.teachers : [];
     const candidates = state.staff.filter((t) => !t.self && own.indexOf(t.uid) === -1 && !active.some((c) => c.uid === t.uid));
@@ -1971,7 +1973,7 @@ export async function renderTutor(root, user, boot) {
       ? active.map((c) => '<div class="row"><div class="row-main"><div class="row-title">' + esc(staffName(c.uid)) + "</div>" +
           '<div class="row-sub">until ' + esc(fmtDate(coverUntil(c))) + "</div></div>" +
           '<div class="row-actions"><button type="button" class="btn small ghost" data-cover-remove="' + esc(c.uid) + '">End now</button></div></div>').join("")
-      : '<p class="hint">Nobody is covering. A cover teacher sees this student and runs their individual lessons until the date you choose; group lessons stay with the group\'s teacher.</p>';
+      : '<p class="hint">' + esc(intro || "Nobody is covering. A cover teacher sees this student and runs their individual lessons until the date you choose; group lessons stay with the group's teachers and cover.") + "</p>";
     if (!state.staffLoaded) return html + '<p class="hint">Staff list not loaded. Close and open this again.</p></div>';
     if (!candidates.length) return html + '<p class="hint">No other staff account to choose. Add a teacher in Settings first.</p></div>';
     html += '<div class="row2" style="margin-top:10px"><div class="field"><label for="coverWho">Who covers</label><select id="coverWho">' +
@@ -1990,31 +1992,39 @@ export async function renderTutor(root, user, boot) {
     const others = state.staff.filter((t) => !t.self && t.uid !== absentUid);
     // Who is covering some of these students now, and until when (latest end).
     const current = {};
-    theirs.forEach((s) => activeCoverOf(s).forEach((c) => {
+    theirs.concat(theirGroups).forEach((x) => activeCoverOf(x).forEach((c) => {
       const d = coverUntil(c);
-      if (!current[c.uid] || current[c.uid].until < d) current[c.uid] = { until: d, count: 0 };
+      if (!current[c.uid]) current[c.uid] = { until: d, count: 0 };
+      if (current[c.uid].until < d) current[c.uid].until = d;
       current[c.uid].count += 1;
     }));
+    const what = (n, g) => {
+      const parts = [];
+      if (n) parts.push(n + " " + plural(n, "student", "students"));
+      if (g) parts.push(g + " " + plural(g, "group", "groups"));
+      return parts.join(" and ");
+    };
     const day = (d) => toLocalInput(d).slice(0, 10);
     const who = absent.name || absent.email;
     let body = '<p class="hint">' + esc(who) + " teaches " + theirs.length + " " + plural(theirs.length, "student", "students") + " of their own" +
       (theirs.length ? ": " + esc(theirs.map((s) => s.name).join(", ")) : "") + ".</p>";
     if (theirGroups.length) {
-      body += '<p class="hint">Group lessons are not covered here: ' + esc(theirGroups.map((g) => g.name).join(", ")) +
-        ". To hand a group over, change its teacher in the group form, and change it back afterwards.</p>";
+      body += '<p class="hint">' + esc(who) + " teaches " + theirGroups.length + " " + plural(theirGroups.length, "group", "groups") + ": " +
+        esc(theirGroups.map((g) => g.name).join(", ")) + ". The cover teacher runs these groups' lessons too.</p>";
     }
     const coverIds = Object.keys(current);
     if (coverIds.length) {
       body += '<div class="section-title">Covering now</div><div class="panel" style="margin-bottom:12px">' + coverIds.map((uid) =>
         '<div class="row"><div class="row-main"><div class="row-title">' + esc(staffName(uid)) + "</div>" +
-        '<div class="row-sub">' + current[uid].count + " " + plural(current[uid].count, "student", "students") + " · until " + esc(fmtDate(current[uid].until)) + "</div></div>" +
+        '<div class="row-sub">' + current[uid].count + " covered · until " + esc(fmtDate(current[uid].until)) + "</div></div>" +
         '<div class="row-actions"><button type="button" class="btn small ghost" data-cover-end="' + esc(uid) + '">End now</button></div></div>').join("") + "</div>";
     }
-    if (theirs.length && others.length) {
+    const total = theirs.length + theirGroups.length;
+    if (total && others.length) {
       body += '<div class="row2"><div class="field"><label for="caWho">Who covers</label><select id="caWho">' +
           others.map((t) => '<option value="' + esc(t.uid) + '">' + esc(t.name || t.email) + (t.role === "tutor" ? " (owner account)" : "") + "</option>").join("") + "</select></div>" +
         '<div class="field"><label for="caUntil">Until (end of that day)</label><input id="caUntil" type="date" min="' + day(new Date()) + '" max="' + day(new Date(Date.now() + 89 * 86400000)) + '" value="' + day(new Date(Date.now() + 6 * 86400000)) + '"></div></div>' +
-        '<button type="button" class="btn small primary" data-cover-all>' + (theirs.length === 1 ? "Cover 1 student" : "Cover all " + theirs.length + " students") + "</button>";
+        '<button type="button" class="btn small primary" data-cover-all>' + (total === 1 ? "Cover " + what(theirs.length, theirGroups.length) : "Cover all " + what(theirs.length, theirGroups.length)) + "</button>";
     } else if (!others.length) {
       body += '<p class="hint">There is no other staff account to cover. Add a teacher first.</p>';
     }
@@ -2034,17 +2044,18 @@ export async function renderTutor(root, user, boot) {
           payload = { by: modal.form.querySelector("#caWho").value, until: until.toISOString() };
         } else {
           const uid = stop.getAttribute("data-cover-end");
-          if (!confirmAction("End " + staffName(uid) + "'s cover of " + who + "'s students now?")) return;
+          if (!confirmAction("End " + staffName(uid) + "'s cover of " + who + "'s students and groups now?")) return;
           payload = { by: uid, end: true };
         }
         (all || stop).disabled = true;
         const res = await api("POST", "/api/tutors/" + absentUid + "/cover", payload);
-        const n = (res.changed || []).length;
+        const done = what((res.changed || []).length, (res.groups || []).length) || "nothing new";
         const skipped = (res.skipped || []).map((x) => x.name + " (" + x.reason + ")");
         toast(all
-          ? staffName(payload.by) + " now covers " + n + " " + plural(n, "student", "students") + (skipped.length ? ". Skipped: " + skipped.join(", ") : "")
-          : "Cover ended for " + n + " " + plural(n, "student", "students"));
+          ? staffName(payload.by) + " now covers " + done + (skipped.length ? ". Skipped: " + skipped.join(", ") : "")
+          : "Cover ended for " + done);
         modal.close();
+        loadGroups();
       } catch (err) {
         toast(err.message, "error");
         if (all) all.disabled = false;
@@ -2054,8 +2065,8 @@ export async function renderTutor(root, user, boot) {
   }
 
   // Sends the whole list; the server replaces the old one and updates who can see the student.
-  async function saveCover(s, list) {
-    const res = await api("POST", "/api/students/" + s.id + "/cover", {
+  async function saveCover(s, list, kind) {
+    const res = await api("POST", "/api/" + (kind || "students") + "/" + s.id + "/cover", {
       cover: list.map((c) => ({ uid: c.uid, until: coverUntil(c).toISOString() }))
     });
     s.cover = res.cover || [];
@@ -2335,7 +2346,8 @@ export async function renderTutor(root, user, boot) {
         : '<p class="hint" data-owner-only>Every student is already in this group.</p>') +
       (full ? '<p class="hint">This group is full (' + g.maxSize + " students at most).</p>" : "") +
       (differ ? '<p class="hint">Students have different numbers of lessons left — that is normal after absences.</p>' : "") +
-      '<p class="hint" style="margin-top:12px">Removing a student takes away their future group lessons only. The lessons they have left stay with them.</p>';
+      '<p class="hint" style="margin-top:12px">Removing a student takes away their future group lessons only. The lessons they have left stay with them.</p>' +
+      (owner ? '<div class="section-title">Cover</div>' + coverHtml(g, "Nobody is covering. A cover teacher sees this group's students and runs its lessons until the date you choose.") : "");
 
     const modal = openModal({
       title: g.name,
@@ -2349,8 +2361,31 @@ export async function renderTutor(root, user, boot) {
       const add = e.target.closest("[data-add-member]");
       const remove = e.target.closest("[data-remove-member]");
       const del = e.target.closest("[data-delete-group]");
+      const coverAdd = e.target.closest("[data-cover-add]");
+      const coverEnd = e.target.closest("[data-cover-remove]");
       try {
-        if (add) {
+        if (coverAdd) {
+          const who = modal.form.querySelector("#coverWho").value;
+          const day = modal.form.querySelector("#coverUntil").value;
+          const p = day.split("-").map(Number);
+          const until = new Date(p[0], p[1] - 1, p[2], 23, 59, 0, 0);
+          if (!day || isNaN(until.getTime())) return toast("Choose the last day of the cover.", "error");
+          coverAdd.disabled = true;
+          await saveCover(g, activeCoverOf(g).concat([{ uid: who, until: until.toISOString() }]), "groups");
+          toast(staffName(who) + " now covers " + g.name);
+          await loadGroups();
+          modal.close();
+          openGroupDetails(g.id);
+        } else if (coverEnd) {
+          const uid = coverEnd.getAttribute("data-cover-remove");
+          if (!confirmAction("End " + staffName(uid) + "'s cover of " + g.name + " now? They stop running its lessons straight away.")) return;
+          coverEnd.disabled = true;
+          await saveCover(g, activeCoverOf(g).filter((c) => c.uid !== uid), "groups");
+          toast("Cover ended");
+          await loadGroups();
+          modal.close();
+          openGroupDetails(g.id);
+        } else if (add) {
           add.disabled = true;
           await api("POST", "/api/groups/" + g.id + "/members", { studentId: modal.form.querySelector("#addMember").value });
           toast("Student added");
@@ -2381,6 +2416,8 @@ export async function renderTutor(root, user, boot) {
         if (add) add.disabled = false;
         if (remove) remove.disabled = false;
         if (del) del.disabled = false;
+        if (coverAdd) coverAdd.disabled = false;
+        if (coverEnd) coverEnd.disabled = false;
       }
     });
   }

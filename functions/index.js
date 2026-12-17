@@ -468,6 +468,7 @@ function serializeGroup(snap) {
   ["createdAt", "updatedAt"].forEach((k) => {
     if (o[k] !== undefined) o[k] = iso(o[k]);
   });
+  if (Array.isArray(o.cover)) o.cover = o.cover.filter((c) => c && c.uid).map((c) => ({ uid: c.uid, until: iso(c.until) }));
   return o;
 }
 
@@ -811,7 +812,7 @@ async function tutorSummary(timeZone, map) {
   for (const e of entries) {
     const s = map[e.student];
     const teachers = e.group
-      ? ((groupsById[e.group] && groupsById[e.group].teachers) || [])
+      ? groupTeachers(groupsById[e.group])
       : (s ? (s.teachers || []).concat(activeCover(s)) : []);
     for (const uid of new Set(teachers)) {
       if (owners.indexOf(uid) !== -1) continue;
@@ -847,9 +848,23 @@ async function runScheduler() {
   }
 
   // Groups first, so a group time wins over an individual weekly time at the same moment.
+  // Ended group cover comes off first too, and the members are worked out again.
   const groupsSnap = await db.collection("groups").get();
   for (const doc of groupsSnap.docs) {
-    await generateForGroup(Object.assign({ id: doc.id }, doc.data()), map, timeZone);
+    const g = Object.assign({ id: doc.id }, doc.data());
+    const cover = Array.isArray(g.cover) ? g.cover : [];
+    if (cover.length) {
+      const active = cover.filter((c) => activeCover({ cover: [c] }).length > 0);
+      if (active.length !== cover.length) {
+        await doc.ref.update({ cover: active });
+        g.cover = active;
+        for (const id of new Set(Array.isArray(g.members) ? g.members : [])) {
+          const ids = await restampStudent(id);
+          if (ids && map[id]) map[id].teacherIds = ids;
+        }
+      }
+    }
+    await generateForGroup(g, map, timeZone);
   }
   for (const s of students) {
     await generateForStudent(s, timeZone);
@@ -967,7 +982,13 @@ function canSeeStudent(user, student) {
 function teachesGroup(user, group) {
   if (!group) return false;
   if (isOwner(user)) return true;
-  return sameOrg(user, group) && listHas(group.teachers, user.uid);
+  return sameOrg(user, group) && groupTeachers(group).indexOf(user.uid) !== -1;
+}
+
+// Who runs a group's lessons right now: its teachers plus anyone covering it (PLAN section 11).
+function groupTeachers(group) {
+  if (!group) return [];
+  return (Array.isArray(group.teachers) ? group.teachers : []).concat(activeCover(group));
 }
 
 function teachesStudent(user, student) {
@@ -1566,7 +1587,7 @@ async function lessonClash(start, excludeStudentId, teachers) {
     const l = d.data();
     if (excludeStudentId && l.student === excludeStudentId) return;
     const other = l.group
-      ? (groupsById[l.group] && groupsById[l.group].teachers) || []
+      ? groupTeachers(groupsById[l.group])
       : (map[l.student] ? (map[l.student].teachers || []).concat(activeCover(map[l.student])) : []);
     if (!shareTeacher(teachers, other)) return;
     const s = map[l.student];
@@ -1770,7 +1791,7 @@ function coverEntryError(student, uid, until, now) {
   if (!uid) return "Choose who covers.";
   if (!until || until.getTime() <= now) return "The cover must end in the future.";
   if (until.getTime() > now + COVER_MAX_DAYS * 86400000) {
-    return "Cover can last " + COVER_MAX_DAYS + " days at most. For longer, make them one of the student's teachers.";
+    return "Cover can last " + COVER_MAX_DAYS + " days at most. For longer, make them a regular teacher instead.";
   }
   if (listHas(student.teachers, uid)) return "That person already teaches " + student.name + ".";
   return "";
@@ -1815,9 +1836,50 @@ app.post("/students/:id/cover", wrap(async (req, res) => {
   res.json({ cover: cover.map((c) => ({ uid: c.uid, until: iso(c.until) })) });
 }));
 
+// Cover for a group: the substitute counts as one of the group's teachers until the entry ends,
+// so they see its members and run its lessons. Same shape and limits as a student's cover.
+app.post("/groups/:id/cover", wrap(async (req, res) => {
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const group = await getGroup(req.params.id);
+  if (!group) return res.status(404).json({ error: "Group not found." });
+  const raw = Array.isArray(req.body.cover) ? req.body.cover : null;
+  if (!raw) return res.status(400).json({ error: "Send the cover list." });
+  if (raw.length > COVER_MAX_ENTRIES) return res.status(400).json({ error: "At most " + COVER_MAX_ENTRIES + " cover teachers at a time." });
+
+  const now = Date.now();
+  const label = { teachers: group.teachers, name: group.name || "this group" };
+  const byUid = {};
+  for (const entry of raw) {
+    const uid = cleanText(entry && entry.uid, 128);
+    const until = toDate(entry && entry.until);
+    const problem = coverEntryError(label, uid, until, now);
+    if (problem) return res.status(400).json({ error: problem });
+    if (!byUid[uid] || byUid[uid].getTime() < until.getTime()) byUid[uid] = until;
+  }
+  const valid = await validStaffIds(Object.keys(byUid), group.orgId || me.orgId);
+  if (valid.length !== Object.keys(byUid).length) return res.status(400).json({ error: "Cover must be a staff account of this school." });
+
+  const before = activeCover(group);
+  const cover = valid.map((uid) => ({ uid: uid, until: TS.fromDate(byUid[uid]) }));
+  await db.collection("groups").doc(group.id).update({ cover: cover, updatedAt: TS.now() });
+  await restampMany(Array.isArray(group.members) ? group.members : []);
+
+  const timeZone = await appTimezone();
+  for (const c of cover) {
+    if (before.indexOf(c.uid) !== -1) continue;
+    await notifyUser(c.uid, {
+      type: "schedule",
+      title: "You are covering " + (group.name || "a group"),
+      body: "Until " + whenText(c.until.toDate(), timeZone) + ". The group's lessons are yours to run until then."
+    });
+  }
+  res.json({ cover: cover.map((c) => ({ uid: c.uid, until: iso(c.until) })) });
+}));
+
 // Cover for all of one teacher's own students at once (a teacher away for a while), or end it.
-// Body: { by, until } or { by, end: true }. Only students whose own teachers include :uid; group
-// lessons stay with the group's teachers (PLAN 4.4), so the groups are listed for the owner.
+// Body: { by, until } or { by, end: true }. Covers the students whose own teachers include :uid
+// and the groups whose teachers include :uid.
 app.post("/tutors/:uid/cover", wrap(async (req, res) => {
   const me = await requireTutor(req, res);
   if (!me) return;
@@ -1860,17 +1922,41 @@ app.post("/tutors/:uid/cover", wrap(async (req, res) => {
   }
 
   const groupsSnap = await db.collection("groups").where("teachers", "array-contains", absent).get();
-  const groups = groupsSnap.docs.filter((d) => !me.orgId || !d.data().orgId || d.data().orgId === me.orgId)
-    .map((d) => ({ id: d.id, name: d.data().name || "" }));
-
-  if (changed.length) {
-    const timeZone = await appTimezone();
-    await notifyUser(by, end
-      ? { type: "schedule", title: "Your cover has ended", body: changed.length + (changed.length === 1 ? " student is" : " students are") + " back with their teacher." }
-      : { type: "schedule", title: "You are covering " + changed.length + (changed.length === 1 ? " student" : " students"),
-          body: "Until " + whenText(until, timeZone) + ": " + changed.map((x) => x.name).join(", ") + "." });
+  const groups = groupsSnap.docs.map((d) => Object.assign({ id: d.id }, d.data()))
+    .filter((g) => !me.orgId || !g.orgId || g.orgId === me.orgId)
+    .filter((g) => !g.archived);
+  const changedGroups = [];
+  for (const g of groups) {
+    const current = (Array.isArray(g.cover) ? g.cover : []).filter((c) => c && c.uid);
+    let next;
+    if (end) {
+      next = current.filter((c) => c.uid !== by);
+      if (next.length === current.length) continue;
+    } else {
+      if (listHas(g.teachers, by)) { skipped.push({ id: g.id, name: g.name, group: true, reason: "already teaches the group" }); continue; }
+      const mine = current.find((c) => c.uid === by);
+      if (mine && toDate(mine.until).getTime() >= until.getTime()) continue;
+      next = current.filter((c) => c.uid !== by);
+      if (next.length >= COVER_MAX_ENTRIES) { skipped.push({ id: g.id, name: g.name, group: true, reason: "already has " + COVER_MAX_ENTRIES + " cover teachers" }); continue; }
+      next.push({ uid: by, until: TS.fromDate(until) });
+    }
+    await db.collection("groups").doc(g.id).update({ cover: next, updatedAt: TS.now() });
+    await restampMany(Array.isArray(g.members) ? g.members : []);
+    changedGroups.push({ id: g.id, name: g.name || "" });
   }
-  res.json({ changed: changed, skipped: skipped, groups: groups });
+
+  if (changed.length || changedGroups.length) {
+    const timeZone = await appTimezone();
+    const parts = [];
+    if (changed.length) parts.push(changed.length + (changed.length === 1 ? " student" : " students"));
+    if (changedGroups.length) parts.push(changedGroups.length + (changedGroups.length === 1 ? " group" : " groups"));
+    const names = changed.concat(changedGroups).map((x) => x.name).join(", ");
+    await notifyUser(by, end
+      ? { type: "schedule", title: "Your cover has ended", body: parts.join(" and ") + " back with their teacher: " + names + "." }
+      : { type: "schedule", title: "You are covering " + parts.join(" and "),
+          body: "Until " + whenText(until, timeZone) + ": " + names + "." });
+  }
+  res.json({ changed: changed, groups: changedGroups, skipped: skipped });
 }));
 
 app.post("/students/:id/link", wrap(async (req, res) => {
@@ -3098,10 +3184,20 @@ app.delete("/tutors/:uid", wrap(async (req, res) => {
     });
     touched.push(d.id);
   }
-  const taught = await db.collection("groups").where("teachers", "array-contains", uid).get();
-  for (const d of taught.docs) {
-    await d.ref.update({ teachers: d.data().teachers.filter((t) => t !== uid), updatedAt: TS.now() });
-    (Array.isArray(d.data().members) ? d.data().members : []).forEach((m) => touched.push(m));
+  // Groups they teach or cover. Cover holds { uid, until }, which array-contains cannot
+  // match on a uid, so every group is looked at.
+  const allGroups = await db.collection("groups").get();
+  for (const d of allGroups.docs) {
+    const g = d.data();
+    const teachers = Array.isArray(g.teachers) ? g.teachers : [];
+    const cover = Array.isArray(g.cover) ? g.cover : [];
+    if (teachers.indexOf(uid) === -1 && !cover.some((c) => c && c.uid === uid)) continue;
+    await d.ref.update({
+      teachers: teachers.filter((t) => t !== uid),
+      cover: cover.filter((c) => c && c.uid !== uid),
+      updatedAt: TS.now()
+    });
+    (Array.isArray(g.members) ? g.members : []).forEach((m) => touched.push(m));
   }
   await restampMany(touched);
 

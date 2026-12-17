@@ -27,10 +27,12 @@ role (step 12c).
 | 8 | A student of this teacher asks to move a lesson | The teacher and you both get the request; no other teacher does |
 | 9 | Owner unticks the teacher on one student | That student disappears from the teacher's open app within seconds |
 | 10 | Owner: the student's Details → Cover → choose the teacher, a last day → Add cover. Then End now | The teacher sees the student at once (card says "You cover until …") and can mark their lesson done; after End now the student disappears from their app |
+| 10b | Owner: a group the teacher does not teach → Details → Cover → the teacher → Add cover. Then End now | The teacher's group card says "You cover until …" and they can mark that group's lesson done, but not the members' individual lessons; after End now the buttons go (reload the app) |
 | 11 | Teacher signs out | The device keeps no copy of the student list (DevTools → Application → Local Storage: no `lesson-app-cache-tutor`; skip if you can't open DevTools) |
 
 Check 6 (a teacher asking the API for another teacher's student gets 404) and the automatic end of
-cover (within 5 minutes after the last day) are covered by the automated tests.
+cover, student and group (within 5 minutes after the last day), are covered by the automated tests.
+Settings → Cover… for a whole teacher now covers their groups as well as their own students.
 
 If any check fails, stop here and remove the teacher (Settings → Remove). Nothing else depends on them.
 
@@ -77,15 +79,13 @@ before they first sign in, so they don't open an empty app.
 
 ## Not covered yet
 
-- **Cover for a whole teacher** (Settings → Cover…) covers their own students, not their groups. For a
-  group, change its teacher in the group form while they're away.
 - **Group call link:** owner only. A group's teacher sees it read-only.
 - **Phase 4** (limits the owner to their own org; needed only for SaaS) is separate. Don't start it
   until no device runs the pre-Phase-2 app.
 
 ## How the script was tested (emulators, 17 Dec 2026)
 
-`functions/test/phase3.test.js`, 5 tests (38 in all with Phase 0 and 2):
+`functions/test/phase3.test.js`, 5 tests (44 in all with Phase 0 and 2):
 
 - End to end through the real API. A co-tutor is assigned one student while still a tutor and still
   sees everything. Dry run: nothing changes. After `--apply`, with the same sign-in token, they see

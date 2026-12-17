@@ -395,12 +395,20 @@ test("cover all of one teacher's students: own students only, groups listed, one
   assert.deepEqual(again.body.changed, []);
   assert.equal(await coverNotices("tB"), 1);
 
-  // The other way round: tB's own student sB goes to tA; tB's group is listed, not covered.
+  // The other way round: tB's own student sB and tB's group g go to tA, with one notice.
   const other = await call("owner", "POST", "/tutors/tB/cover", { by: "tA", until: until });
   assert.deepEqual(other.body.changed.map((x) => x.id), ["sB"]);
   assert.deepEqual(other.body.groups.map((g) => g.id), ["g"]);
   assert.equal((await call("tA", "GET", "/students/sB")).status, 200);
   assert.deepEqual((await get("groups/g")).teachers, ["tB"]);
+  assert.deepEqual((await get("groups/g")).cover.map((c) => c.uid), ["tA"]);
+  const start = (await get("lessons/lA_group")).start.toDate().toISOString();
+  assert.equal((await call("tA", "PATCH", "/group-lessons", { groupId: "g", start: start, note: "sub" })).status, 200);
+  assert.equal(await coverNotices("tA"), 1);
+  const endB = await call("owner", "POST", "/tutors/tB/cover", { by: "tA", end: true });
+  assert.deepEqual(endB.body.groups.map((g) => g.id), ["g"]);
+  assert.deepEqual((await get("groups/g")).cover, []);
+  assert.equal((await call("tA", "PATCH", "/group-lessons", { groupId: "g", start: start, note: "late" })).status, 404);
 
   const ended = await call("owner", "POST", "/tutors/tA/cover", { by: "tB", end: true });
   assert.deepEqual(ended.body.changed.map((x) => x.id), ["sA"]);
@@ -420,4 +428,61 @@ test("cover all: owner only; refuses self-cover, other orgs and bad dates; skips
   assert.equal(r.status, 200);
   assert.deepEqual(r.body.changed, []);
   assert.deepEqual(r.body.skipped.map((x) => x.id), ["sA"]);
+});
+
+/* ---------- group cover ---------- */
+
+test("group cover: the substitute sees the members and runs the group's lessons, not their own; expiry removes it", async () => {
+  await makeUser("tC", "teacher", "org1");
+  const until = new Date(Date.now() + 2 * 86400000).toISOString();
+  const start = (await get("lessons/lA_group")).start.toDate().toISOString();
+  assert.equal((await call("tC", "GET", "/students/sA")).status, 404);
+  assert.equal((await call("tC", "PATCH", "/group-lessons", { groupId: "g", start: start, note: "x" })).status, 404);
+
+  const r = await call("owner", "POST", "/groups/g/cover", { cover: [{ uid: "tC", until: until }] });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual((await get("students/sA")).teacherIds, ["tA", "tB", "tC"]);
+  assert.deepEqual((await get("lessons/lA_group")).teacherIds, ["tA", "tB", "tC"]);
+  assert.equal((await call("tC", "GET", "/students/sA")).status, 200);
+  assert.equal((await call("tC", "PATCH", "/group-lessons", { groupId: "g", start: start, note: "sub" })).status, 200);
+  assert.equal((await call("tC", "GET", "/groups/g/posts")).status, 200);
+  assert.equal((await call("tC", "PATCH", "/lessons/lA_own", { note: "x" })).status, 403); // sA's own lesson is tA's
+  const groups = (await call("tC", "GET", "/groups")).body.groups;
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].teaching, true);
+  assert.equal(typeof groups[0].cover[0].until, "string");
+  assert.equal(await coverNotices("tC"), 1);
+  assert.equal((await call("owner", "POST", "/groups/g/cover", { cover: [{ uid: "tC", until: until }] })).status, 200);
+  assert.equal(await coverNotices("tC"), 1);
+
+  // Ended cover is taken off by the scheduler, and the members are restamped.
+  await db.doc("groups/g").update({ cover: [{ uid: "tC", until: at(-1) }] });
+  await call("owner", "POST", "/scheduler/run");
+  assert.deepEqual((await get("groups/g")).cover, []);
+  assert.deepEqual((await get("students/sA")).teacherIds, ["tA", "tB"]);
+  assert.deepEqual((await get("lessons/lA_group")).teacherIds, ["tA", "tB"]);
+  assert.equal((await call("tC", "GET", "/students/sA")).status, 404);
+});
+
+test("group cover: owner only, bad entries refused; removing the substitute's account takes them off", async () => {
+  await makeUser("tC", "teacher", "org1");
+  const soon = new Date(Date.now() + 86400000).toISOString();
+  assert.equal((await call("tB", "POST", "/groups/g/cover", { cover: [{ uid: "tC", until: soon }] })).status, 403);
+  assert.equal((await call("owner", "POST", "/groups/nope/cover", { cover: [] })).status, 404);
+  const bad = [
+    [{ uid: "tC", until: new Date(Date.now() - 60000).toISOString() }],
+    [{ uid: "tC", until: new Date(Date.now() + 91 * 86400000).toISOString() }],
+    [{ uid: "tB", until: soon }], // already teaches the group
+    [{ uid: "tX", until: soon }], // other org
+    [{ uid: "u1", until: soon }]
+  ];
+  for (const cover of bad) {
+    assert.equal((await call("owner", "POST", "/groups/g/cover", { cover: cover })).status, 400, JSON.stringify(cover));
+  }
+  assert.equal((await get("groups/g")).cover, undefined);
+
+  assert.equal((await call("owner", "POST", "/groups/g/cover", { cover: [{ uid: "tC", until: soon }] })).status, 200);
+  assert.equal((await call("owner", "DELETE", "/tutors/tC")).status, 200);
+  assert.deepEqual((await get("groups/g")).cover, []);
+  assert.deepEqual((await get("students/sA")).teacherIds, ["tA", "tB"]);
 });

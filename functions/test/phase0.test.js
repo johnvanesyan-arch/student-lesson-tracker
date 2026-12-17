@@ -79,17 +79,20 @@ beforeEach(clearAll);
 
 /* ---------- lib/access ---------- */
 
-test("computeTeacherIds: own teachers + active cover + group teachers, sorted, no duplicates", () => {
+test("computeTeacherIds: own teachers + active cover + group teachers and group cover, sorted, no duplicates", () => {
   const now = new Date("2026-12-17T12:00:00Z");
   const student = { id: "s1", teachers: ["t2", "t1"], cover: [
     { uid: "c1", until: new Date("2026-12-18T00:00:00Z") },
     { uid: "cOld", until: new Date("2026-12-17T11:59:00Z") }
   ] };
   const groups = [
-    { id: "g1", members: ["s1", "s9"], teachers: ["tg", "t1"] },
-    { id: "g2", members: ["s9"], teachers: ["tz"] }
+    { id: "g1", members: ["s1", "s9"], teachers: ["tg", "t1"], cover: [
+      { uid: "gc", until: new Date("2026-12-18T00:00:00Z") },
+      { uid: "gcOld", until: new Date("2026-12-17T11:00:00Z") }
+    ] },
+    { id: "g2", members: ["s9"], teachers: ["tz"], cover: [{ uid: "gz", until: new Date("2026-12-18T00:00:00Z") }] }
   ];
-  assert.deepEqual(computeTeacherIds(student, groups, now), ["c1", "t1", "t2", "tg"]);
+  assert.deepEqual(computeTeacherIds(student, groups, now), ["c1", "gc", "t1", "t2", "tg"]);
   assert.deepEqual(computeTeacherIds({ id: "s2" }, groups, now), []);
 });
 

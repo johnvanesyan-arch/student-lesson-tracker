@@ -24,14 +24,16 @@ function activeCover(student, now) {
     .map((c) => c.uid);
 }
 
-// teacherIds = the student's own teachers, plus active cover, plus the teachers of
-// every group the student is a member of. Sorted, so an unchanged list compares equal.
+// teacherIds = the student's own teachers, plus their active cover, plus the teachers and
+// active cover of every group the student is a member of. Sorted, so an unchanged list
+// compares equal. (`cover` works the same on a student and on a group: [{ uid, until }].)
 function computeTeacherIds(student, groups, now) {
   const set = new Set(uids(student && student.teachers));
   activeCover(student, now).forEach((u) => set.add(u));
   (groups || []).forEach((g) => {
     if (g && Array.isArray(g.members) && g.members.indexOf(student.id) !== -1) {
       uids(g.teachers).forEach((u) => set.add(u));
+      activeCover(g, now).forEach((u) => set.add(u));
     }
   });
   return Array.from(set).sort();

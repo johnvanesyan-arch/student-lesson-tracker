@@ -163,11 +163,13 @@ students/{id}
   // (no primaryTeacher field: the first entry of teachers is the main teacher. Changed in Phase 0, 17 Dec)
   cover: [{ uid, until }]       // NEW. Temporary cover, see section 11
   teacherIds: string[]          // NEW. COMPUTED by the server, never edited by hand:
-                                //   teachers  ∪  active cover uids  ∪  teachers of every group the student is in
+                                //   teachers  ∪  active cover uids  ∪  teachers and active cover of every
+                                //   group the student is in
 
 groups/{id}
   orgId: string                 // NEW
   teachers: string[]            // NEW. Who teaches the group (see 4.4)
+  cover: [{ uid, until }]       // NEW (17 Dec 2026). Temporary group cover, see section 11
 
 lessons/{id}, history/{id}
   orgId: string                 // NEW
@@ -549,10 +551,26 @@ student's teachers.
 next to the absent person. Owner-only `POST /tutors/:uid/cover` with `{ by, until }` adds or extends
 cover on every non-archived student whose own teachers include them, with the same checks as single
 cover; `{ by, end: true }` ends it. Students the substitute already teaches, or that already have 5 cover
-teachers, are skipped and reported. The substitute gets one notification listing the students. **Group
-lessons are not covered** (they belong to the group's teachers, section 4.4); the dialog names the
-absent person's groups so the owner can change the group's teacher in the group form for the time
-being.
+teachers, are skipped and reported. The substitute gets one notification listing the students.
+(Until group cover was built, the same day, groups were listed here but not covered.)
+
+**Group cover** (built 17 Dec 2026): `groups/{id}.cover = [{ uid, until }]`, same shape and limits as
+a student's. While an entry is active the uid counts as one of the group's teachers everywhere section
+4.4 asks "who teaches this group": acting on its lessons (`teachesGroup`), the members' `teacherIds`
+(so the substitute sees the members and their lessons), the upcoming-lessons summary, and the clash
+check for one-off lessons. The weekly-time clash check still uses permanent teachers only, as for
+student cover: cover is temporary and does not own a weekly time. Owner-only `POST /groups/:id/cover`
+replaces the list (refuses someone who already teaches the group), restamps the members, and tells
+each new substitute once. The scheduler removes expired group cover and restamps the members before it
+makes new lessons; removing a staff account takes them off every group's cover too. In the app: a
+**Cover** section in the group's **Details** and a cover badge on the group card. **Cover for all of
+one teacher's students** now also covers every non-archived group whose teachers include the absent
+person, with the same skip rules; the response lists the changed groups and the single notification
+counts students and groups.
+
+What a group substitute does *not* get: the members' individual lessons (those stay with each
+student's own teachers and cover), their links and materials (`teachesStudent`), or the group's call
+link (owner only, as for the group's own teachers).
 
 ---
 
