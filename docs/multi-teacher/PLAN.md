@@ -584,10 +584,12 @@ Each phase is deployable and reversible on its own.
     a. tell them first: from now on they see only their own students, no payments, no export, no staff settings;
     b. assign their students (student form → Teachers) and the groups they teach. While they are still a
        `tutor`, this changes nothing for them;
-    c. change their role to `teacher` and their `orgId` to yours, with a one-off admin call (`users/{uid}`
-       is server-only). Rules and server read the role on every request, so the change applies at once;
-       no sign-out is needed [emulator B7];
+    c. change their role to `teacher` and their `orgId` to yours with `functions/scripts/set-role.js`
+       (`users/{uid}` is server-only; a script, not an app button, so a co-tutor can't demote the owner).
+       Rules and server read the role on every request, so the change applies at once; no sign-out is
+       needed [emulator B7, phase3 test 1]. An app already open must be reopened to switch screens;
     d. on their phone: they see exactly their students (section 14, checks 4–6).
+    Steps, commands and checks: `RUNBOOK-phase3.md`.
     Rollback for one person: set the role back to `tutor`.
 13. Then add new staff.
 
