@@ -48,7 +48,7 @@ The ones marked **open** need your call (section 15). The rest follow from the c
 | D4 | Role and org come from `users/{uid}`, not from claims | Recommended, see section 3 |
 | D5 | Money is owner-only | Recommended (11 Dec). One leftover exposure is described in section 13 |
 | D6 | A student can have several teachers | Recommended (11 Dec) |
-| D7 | What a teacher may do through the API | **Open**: proposed list in section 8 |
+| D7 | What a teacher may do through the API | **Decided 17 Dec**: the tables in section 8.2 |
 | D8 | What happens to existing second "tutor" accounts | **Open**: section 12, step 0 |
 | D9 | Who teaches a group | **Open**: assumption in section 4.4 |
 | D10 | Cover teachers now or later | **Open**: section 11 |
@@ -343,7 +343,7 @@ async function requireStudentAccess(req, res, studentId)   // requireStaff + get
 
 Answer **404, not 403**, for a student the teacher may not see, so ids can't be probed.
 
-### 8.2 What a teacher may do: proposed (D7, open)
+### 8.2 What a teacher may do (D7, decided 17 Dec 2026)
 
 Rule of thumb: **a teacher runs the lessons of their own students; the owner runs money, packages,
 accounts and the timetable of the school.**
@@ -369,13 +369,28 @@ accounts and the timetable of the school.**
 | Delete a lesson (as opposed to cancel) | `DELETE /lessons/:id`, `DELETE /group-lessons` |
 | Groups: create, edit, members, delete | `POST/PATCH/DELETE /groups…` |
 | School holidays | `/schedule/skip-date`, `/restore-date` |
-| Staff and settings | `/tutors…`, `POST /settings/*` |
+| Staff and settings | `/tutors…`, `POST /settings/currency`, `POST /settings/timezone` |
+| Run the scheduler by hand | `POST /scheduler/run` (`index.js:964`) |
 
 Endpoints for students (`/lessons/:id/request`, `/withdraw`, `/absent`, `/my/*`, `/me/message`) are
-unchanged.
+unchanged. A teacher calling them gets nothing useful [code]: `/my/*` and `/me/message` look up the
+caller's own student record (`where("user","==",uid)`), which a teacher does not have, and
+`/request`, `/withdraw`, `/absent` refuse anyone who is neither the lesson's student nor a `tutor`
+(`index.js:1695, 1730, 2291`).
 
-Every endpoint currently guarded by `requireTutor` must be listed in one of these two tables before
-Phase 2 ships. Practical check: `grep -n "requireTutor" functions/index.js` and tick each line.
+**Coverage check, done 17 Dec 2026.** All 65 routes in `functions/index.js` were listed with their
+guard. Each of the 49 `requireTutor` routes is in one of the two tables above. The 10 `requireUser`
+routes are the student endpoints, `/me`, `/push/test` and `GET /settings`. The 6 routes without a guard
+(`/health`, `GET/POST /bootstrap`, `/push/public-key`, `GET/POST /invite/:token…`) are reachable
+before sign-in and are not affected. Two routes appear twice (`/my/referral`, `/referrals`); see
+section 13.
+
+**Client consequence found by the check:** the staff screen POSTs the device's time zone to
+`/settings/timezone` on every start (`views_tutor.js:50–53`), and that setting is school-wide. A
+teacher's start must skip this call; otherwise it gets a silent 403 today and, if the route were ever
+opened to staff, a teacher in another time zone would move every lesson reminder. The same flaw already
+exists with two co-owners in different time zones. Recommended: send it only when no time zone is set
+yet, and change it only from Settings.
 
 ### 8.3 Stamping
 
@@ -531,9 +546,8 @@ Each phase is deployable and reversible on its own.
 
 ## 15. Open decisions
 
-1. **D7: teacher permissions.** Recommended: the table in 8.2. Main judgement calls: may a teacher
-   *move* lessons (recommended yes, it's daily work) and *add* extra lessons (recommended yes; they
-   consume the package, but the owner sees them).
+1. ~~**D7: teacher permissions.**~~ **Decided 17 Dec 2026:** the tables in 8.2 as proposed. Teachers
+   may move and add lessons for their own students.
 2. **D8: existing extra "tutor" accounts.** Recommended: convert to `teacher` unless that person is a
    real co-owner who should see money.
 3. **D9: groups taught by a set teacher, as in 4.4.** Recommended yes.
