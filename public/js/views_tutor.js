@@ -420,10 +420,55 @@ export async function renderTutor(root, user, boot) {
 
   /* ---------- rendering ---------- */
 
+  // The page is redrawn from scratch whenever data changes. These two helpers keep what the tutor is
+  // in the middle of: which menu is open and which button has the keyboard focus.
+  const FOCUS_ATTRS = ["data-act", "data-id", "data-tab", "data-key", "data-filter", "data-view", "data-notif", "data-group", "data-start", "data-kind"];
+
+  function focusSelector(el) {
+    if (el.hasAttribute("data-act")) {
+      return FOCUS_ATTRS.filter((a) => el.hasAttribute(a)).map((a) => "[" + a + '="' + String(el.getAttribute(a)).replace(/["\\]/g, "\\$&") + '"]').join("");
+    }
+    if (el.tagName === "SUMMARY") {
+      if (el.parentElement && el.parentElement.classList.contains("hmenu")) return ".hmenu > summary";
+      const label = el.getAttribute("aria-label");
+      return label ? 'summary[aria-label="' + label.replace(/["\\]/g, "\\$&") + '"]' : "summary";
+    }
+    return "";
+  }
+
+  function menuKey(menu) {
+    if (menu.classList.contains("hmenu")) return "hmenu";
+    const first = menu.querySelector("[data-id]");
+    return first ? "card:" + first.getAttribute("data-id") : "";
+  }
+
+  function captureUi() {
+    const a = document.activeElement;
+    const ui = { menus: [], focus: null };
+    root.querySelectorAll(".hmenu[open], .cardmenu[open]").forEach((m) => { const k = menuKey(m); if (k) ui.menus.push(k); });
+    if (a && a !== document.body && root.contains(a) && a.id !== "search") {
+      const sel = focusSelector(a);
+      if (sel) ui.focus = { sel: sel, inMenu: !!a.closest(".hmenu-list") };
+    }
+    return ui;
+  }
+
+  function restoreUi(ui) {
+    ui.menus.forEach((k) => {
+      const menu = Array.from(root.querySelectorAll(".hmenu, .cardmenu")).find((m) => menuKey(m) === k);
+      if (menu) menu.setAttribute("open", "");
+    });
+    if (!ui.focus) return;
+    const matches = Array.from(root.querySelectorAll(ui.focus.sel));
+    const target = matches.find((m) => !!m.closest(".hmenu-list") === ui.focus.inMenu) || matches[0];
+    if (target && target.offsetParent !== null) target.focus({ preventScroll: true });
+  }
+
   function render() {
     const active = document.activeElement;
     const wasSearch = active && active.id === "search";
     const caret = wasSearch ? active.selectionStart : null;
+    const ui = captureUi();
 
     const pending = state.lessons.filter((l) => l.requestStatus === "pending");
     const unread = state.notifications.filter((n) => !n.read).length;
@@ -451,6 +496,7 @@ export async function renderTutor(root, user, boot) {
 
     root.innerHTML = html;
     updateOfflineBar();
+    restoreUi(ui);
 
     if (wasSearch) {
       const el = root.querySelector("#search");
