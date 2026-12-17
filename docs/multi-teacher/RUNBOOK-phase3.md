@@ -12,6 +12,51 @@ role (step 12c).
 - The list of extra tutor accounts you wrote down for Phase 0.
 - For step 12 only: the same credentials you used for the backfill, and the org id you chose (e.g. `main`).
 
+## Deploying cover (student cover, "Cover all", group cover)
+
+Cover was built after the Phase 0 + Phase 2 deploy order was written (commits `2dc2472` to `7c2838b`).
+Which case are you in?
+
+**A. You have not deployed this branch yet.** Nothing extra: the combined order in `RUNBOOK-phase0.md`
+ships cover with everything else. Do checks 10, 10b and 10c (table below) as part of step 11.
+
+**B. You already deployed an earlier commit of this branch.** Deploy the latest commit like this:
+
+1. **Nothing for rules, indexes or the backfill.** `firestore.rules`, `firestore.indexes.json` and
+   `firebase.json` have not changed since Phase 2. Cover adds a `cover` field to students and groups;
+   existing records without it behave as "nobody covering". No new index is needed.
+2. **Functions first:**
+   ```bash
+   firebase deploy --only functions --project student-lesson-tracker-e42f5
+   ```
+   Until step 3, devices run the older app. If that app already has the "Cover all" dialog, its
+   message after "Cover all" counts students only, though groups are covered too. Nothing else differs.
+   (The other way round, new app on old server, Group Details → Add cover would fail; hence this order.)
+3. **Hosting:**
+   ```bash
+   firebase deploy --only hosting --project student-lesson-tracker-e42f5
+   ```
+   Devices pick up the new app at their next start. No cache-name change is needed: the app files are
+   fetched from the network first.
+4. **Cover checks** (owner's phone plus a teacher's device; needs at least one teacher, so after step 11
+   if you have none yet):
+
+| # | Check | Pass when |
+|---|---|---|
+| 10 | Student Details → Cover → a teacher, a last day → Add cover. Then End now | As in step 11 below |
+| 10b | A group the teacher does not teach → Details → Cover → Add cover. Then End now | As in step 11 below |
+| 10c | Settings → Staff accounts → **Cover…** next to a teacher who has a group → another teacher → Cover all. Then End now in the same dialog | The message names students *and* groups ("now covers 2 students and 1 group"); the substitute gets one notification; after End now, "Cover ended for …" names the same counts |
+
+   Automatic end of cover (within 5 minutes after the last day, for students and groups) is covered by
+   the automated tests; you can also see it the morning after a short cover.
+
+**Rollback (case B):** first **end every group cover** (each group's Details → End now, or "Cover…" →
+End now). Then redeploy the previous commit's hosting, then functions. Why the first step: older
+server code ignores group cover, so it would neither use nor remove it, and a substitute would keep
+*reading* that group's students and lessons (the database rules go by the stored list of who may see a
+student) until something else recalculates that list. Student cover can stay: every commit from Phase 2
+(`1cf257b`) on uses it and removes it when it ends.
+
 ## Step 11: one new teacher, checked by hand
 
 1. Owner app → Students → Settings → Staff accounts → fill in name, email, password → **Add teacher**.

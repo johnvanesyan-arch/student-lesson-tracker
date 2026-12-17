@@ -23,6 +23,9 @@
 > button now creates a **teacher**; a staff account made before the backfill gets no org and sees
 > nothing. Rollback: redeploy the previous commit's hosting, then functions. Rules and backfilled fields
 > can stay; they only add.
+>
+> Already deployed an earlier commit of this branch and now shipping cover? See "Deploying cover" in
+> `RUNBOOK-phase3.md`: functions then hosting, nothing else, and its own rollback rule.
 
 What Phase 0 ships:
 
