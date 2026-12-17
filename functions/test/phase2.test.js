@@ -486,3 +486,64 @@ test("group cover: owner only, bad entries refused; removing the substitute's ac
   assert.deepEqual((await get("groups/g")).cover, []);
   assert.deepEqual((await get("students/sA")).teacherIds, ["tA", "tB"]);
 });
+
+/* ---------- review fixes (cover) ---------- */
+
+test("cover kept for someone who has since become a permanent teacher is dropped, not refused", async () => {
+  await makeUser("tC", "teacher", "org1");
+  const soon = new Date(Date.now() + 86400000).toISOString();
+  assert.equal((await call("owner", "POST", "/groups/g/cover", { cover: [{ uid: "tA", until: soon }] })).status, 200);
+  await db.doc("groups/g").update({ teachers: ["tB", "tA"] });
+  const r = await call("owner", "POST", "/groups/g/cover", { cover: [{ uid: "tA", until: soon }, { uid: "tC", until: soon }] });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual((await get("groups/g")).cover.map((c) => c.uid), ["tC"]);
+  // A new entry for a permanent teacher is still refused.
+  assert.equal((await call("owner", "POST", "/groups/g/cover", { cover: [{ uid: "tB", until: soon }] })).status, 400);
+
+  assert.equal((await call("owner", "POST", "/students/sB/cover", { cover: [{ uid: "tA", until: soon }] })).status, 200);
+  await db.doc("students/sB").update({ teachers: ["tB", "tA"] });
+  const s = await call("owner", "POST", "/students/sB/cover", { cover: [{ uid: "tA", until: soon }, { uid: "tC", until: soon }] });
+  assert.equal(s.status, 200, JSON.stringify(s.body));
+  assert.deepEqual((await get("students/sB")).cover.map((c) => c.uid), ["tC"]);
+});
+
+test("ending cover all also ends it where the absent teacher has since left, or the group was archived", async () => {
+  const until = new Date(Date.now() + 3 * 86400000).toISOString();
+  assert.equal((await call("owner", "POST", "/tutors/tB/cover", { by: "tA", until: until })).status, 200);
+  assert.equal((await get("groups/g")).cover[0].for, "tB");
+  // Meanwhile tB is taken off sB, and the group is archived.
+  await db.doc("students/sB").update({ teachers: [] });
+  await db.doc("groups/g").update({ archived: true });
+  // Cover tA has on sB for another reason would stay; here there is none.
+  const r = await call("owner", "POST", "/tutors/tB/cover", { by: "tA", end: true });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.changed.map((x) => x.id), ["sB"]);
+  assert.deepEqual(r.body.groups.map((x) => x.id), ["g"]);
+  assert.deepEqual((await get("students/sB")).cover, []);
+  assert.deepEqual((await get("groups/g")).cover, []);
+  assert.deepEqual((await get("students/sA")).teacherIds, ["tA", "tB"]);
+
+  // Cover made for a different absence is left alone.
+  await db.doc("students/sO").update({ cover: [{ uid: "tA", until: at(24), for: "someoneElse" }] });
+  await call("owner", "POST", "/tutors/tB/cover", { by: "tA", end: true });
+  assert.equal((await get("students/sO")).cover.length, 1);
+});
+
+test("editing a cover list keeps the cover-all mark on entries that stay", async () => {
+  const until = new Date(Date.now() + 3 * 86400000).toISOString();
+  await call("owner", "POST", "/tutors/tB/cover", { by: "tA", until: until });
+  await makeUser("tC", "teacher", "org1");
+  const cover = (await call("owner", "GET", "/groups")).body.groups.find((g) => g.id === "g").cover;
+  assert.equal(cover[0].for, "tB");
+  assert.equal((await call("owner", "POST", "/groups/g/cover", { cover: cover.concat([{ uid: "tC", until: until }]) })).status, 200);
+  assert.deepEqual((await get("groups/g")).cover.map((c) => c.for || ""), ["tB", ""]);
+});
+
+test("cover all skips archived students and groups when adding", async () => {
+  await db.doc("students/sB").update({ archived: true });
+  await db.doc("groups/g").update({ archived: true });
+  const r = await call("owner", "POST", "/tutors/tB/cover", { by: "tA", until: new Date(Date.now() + 86400000).toISOString() });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.changed, []);
+  assert.deepEqual(r.body.groups, []);
+});

@@ -568,6 +568,16 @@ one teacher's students** now also covers every non-archived group whose teachers
 person, with the same skip rules; the response lists the changed groups and the single notification
 counts students and groups.
 
+**Review fixes (17 Dec 2026):**
+- Expired cover (student or group) is removed only *after* the restamp succeeds, so a failed restamp
+  is retried on the next run instead of leaving the substitute in `teacherIds`.
+- Cover made by "Cover all" carries `for: <absent uid>`. Ending it also finds entries on students and
+  groups the absent teacher has since left, or that were archived; the dialog lists those too. Editing
+  a cover list keeps the mark on entries that stay. Cover made for another absence is not touched.
+- An existing cover entry for someone who has since become a permanent teacher is dropped quietly
+  when the list is saved, instead of refusing the whole list. A *new* entry for a permanent teacher is
+  still refused.
+
 What a group substitute does *not* get: the members' individual lessons (those stay with each
 student's own teachers and cover), their links and materials (`teachesStudent`), or the group's call
 link (owner only, as for the group's own teachers).

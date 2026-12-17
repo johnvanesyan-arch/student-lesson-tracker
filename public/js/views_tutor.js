@@ -1992,7 +1992,17 @@ export async function renderTutor(root, user, boot) {
     const others = state.staff.filter((t) => !t.self && t.uid !== absentUid);
     // Who is covering some of these students now, and until when (latest end).
     const current = {};
+    // Also cover made for this absence on students and groups they no longer teach, or that
+    // were archived since, so it can still be ended here.
+    const leftOver = state.students.concat(state.groups).filter((x) => theirs.indexOf(x) === -1 && theirGroups.indexOf(x) === -1 &&
+      activeCoverOf(x).some((c) => c.for === absentUid));
     theirs.concat(theirGroups).forEach((x) => activeCoverOf(x).forEach((c) => {
+      const d = coverUntil(c);
+      if (!current[c.uid]) current[c.uid] = { until: d, count: 0 };
+      if (current[c.uid].until < d) current[c.uid].until = d;
+      current[c.uid].count += 1;
+    }));
+    leftOver.forEach((x) => activeCoverOf(x).filter((c) => c.for === absentUid).forEach((c) => {
       const d = coverUntil(c);
       if (!current[c.uid]) current[c.uid] = { until: d, count: 0 };
       if (current[c.uid].until < d) current[c.uid].until = d;

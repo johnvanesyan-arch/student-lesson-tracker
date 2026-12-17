@@ -468,7 +468,9 @@ function serializeGroup(snap) {
   ["createdAt", "updatedAt"].forEach((k) => {
     if (o[k] !== undefined) o[k] = iso(o[k]);
   });
-  if (Array.isArray(o.cover)) o.cover = o.cover.filter((c) => c && c.uid).map((c) => ({ uid: c.uid, until: iso(c.until) }));
+  if (Array.isArray(o.cover)) {
+    o.cover = o.cover.filter((c) => c && c.uid).map((c) => Object.assign({ uid: c.uid, until: iso(c.until) }, c.for ? { for: c.for } : {}));
+  }
   return o;
 }
 
@@ -842,9 +844,11 @@ async function runScheduler() {
     if (!cover.length) continue;
     const active = cover.filter((c) => activeCover({ cover: [c] }).length > 0);
     if (active.length === cover.length) continue;
+    // Restamp first (computeTeacherIds already leaves ended entries out), then remove the entries.
+    // If the restamp fails, the ended entries stay and the next run tries again.
+    s.teacherIds = await restampStudent(s.id);
     await db.collection("students").doc(s.id).update({ cover: active });
     s.cover = active;
-    s.teacherIds = await restampStudent(s.id);
   }
 
   // Groups first, so a group time wins over an individual weekly time at the same moment.
@@ -856,12 +860,13 @@ async function runScheduler() {
     if (cover.length) {
       const active = cover.filter((c) => activeCover({ cover: [c] }).length > 0);
       if (active.length !== cover.length) {
-        await doc.ref.update({ cover: active });
-        g.cover = active;
+        // Members first, then the group, for the same reason as above.
         for (const id of new Set(Array.isArray(g.members) ? g.members : [])) {
           const ids = await restampStudent(id);
           if (ids && map[id]) map[id].teacherIds = ids;
         }
+        await doc.ref.update({ cover: active });
+        g.cover = active;
       }
     }
     await generateForGroup(g, map, timeZone);
@@ -1797,6 +1802,16 @@ function coverEntryError(student, uid, until, now) {
   return "";
 }
 
+// A cover entry to store. Cover made by "Cover all" carries `for` (the absent teacher), so ending
+// it later finds the entry even if that teacher has since left the student or group; an entry
+// that stays in an edited list keeps it.
+function coverEntry(uid, until, previous) {
+  const old = (Array.isArray(previous) ? previous : []).find((c) => c && c.uid === uid);
+  const entry = { uid: uid, until: TS.fromDate(until) };
+  if (old && old.for) entry.for = old.for;
+  return entry;
+}
+
 app.post("/students/:id/cover", wrap(async (req, res) => {
   const me = await requireTutor(req, res);
   if (!me) return;
@@ -1807,10 +1822,12 @@ app.post("/students/:id/cover", wrap(async (req, res) => {
   if (raw.length > COVER_MAX_ENTRIES) return res.status(400).json({ error: "At most " + COVER_MAX_ENTRIES + " cover teachers at a time." });
 
   const now = Date.now();
+  const kept = (Array.isArray(student.cover) ? student.cover : []).map((c) => c && c.uid);
   const byUid = {};
   for (const entry of raw) {
     const uid = cleanText(entry && entry.uid, 128);
     const until = toDate(entry && entry.until);
+    if (uid && listHas(student.teachers, uid) && kept.indexOf(uid) !== -1) continue; // now a permanent teacher
     const problem = coverEntryError(student, uid, until, now);
     if (problem) return res.status(400).json({ error: problem });
     if (!byUid[uid] || byUid[uid].getTime() < until.getTime()) byUid[uid] = until;
@@ -1819,7 +1836,7 @@ app.post("/students/:id/cover", wrap(async (req, res) => {
   if (valid.length !== Object.keys(byUid).length) return res.status(400).json({ error: "Cover must be a staff account of this school." });
 
   const before = activeCover(student);
-  const cover = valid.map((uid) => ({ uid: uid, until: TS.fromDate(byUid[uid]) }));
+  const cover = valid.map((uid) => coverEntry(uid, byUid[uid], student.cover));
   await db.collection("students").doc(student.id).update({ cover: cover, updatedAt: TS.now() });
   await restampStudent(student.id);
 
@@ -1849,10 +1866,12 @@ app.post("/groups/:id/cover", wrap(async (req, res) => {
 
   const now = Date.now();
   const label = { teachers: group.teachers, name: group.name || "this group" };
+  const kept = (Array.isArray(group.cover) ? group.cover : []).map((c) => c && c.uid);
   const byUid = {};
   for (const entry of raw) {
     const uid = cleanText(entry && entry.uid, 128);
     const until = toDate(entry && entry.until);
+    if (uid && listHas(label.teachers, uid) && kept.indexOf(uid) !== -1) continue; // now a permanent teacher
     const problem = coverEntryError(label, uid, until, now);
     if (problem) return res.status(400).json({ error: problem });
     if (!byUid[uid] || byUid[uid].getTime() < until.getTime()) byUid[uid] = until;
@@ -1861,7 +1880,7 @@ app.post("/groups/:id/cover", wrap(async (req, res) => {
   if (valid.length !== Object.keys(byUid).length) return res.status(400).json({ error: "Cover must be a staff account of this school." });
 
   const before = activeCover(group);
-  const cover = valid.map((uid) => ({ uid: uid, until: TS.fromDate(byUid[uid]) }));
+  const cover = valid.map((uid) => coverEntry(uid, byUid[uid], group.cover));
   await db.collection("groups").doc(group.id).update({ cover: cover, updatedAt: TS.now() });
   await restampMany(Array.isArray(group.members) ? group.members : []);
 
@@ -1896,10 +1915,15 @@ app.post("/tutors/:uid/cover", wrap(async (req, res) => {
   }
   if (!(await validStaffIds([by], me.orgId)).length) return res.status(400).json({ error: "Cover must be a staff account of this school." });
 
-  const snap = await db.collection("students").where("teachers", "array-contains", absent).get();
-  const students = snap.docs.map((d) => Object.assign({ id: d.id }, d.data()))
-    .filter((x) => !me.orgId || !x.orgId || x.orgId === me.orgId)
-    .filter((x) => !x.archived);
+  // Adding: the absent teacher's own non-archived students and groups. Ending: those, archived
+  // ones too, and anything still carrying cover made for this absence (`for`), even where the
+  // absent teacher is no longer a teacher.
+  const madeFor = (x) => (Array.isArray(x.cover) ? x.cover : []).some((c) => c && c.uid === by && c.for === absent);
+  const inScope = (x) => (!me.orgId || !x.orgId || x.orgId === me.orgId) &&
+    (end ? (listHas(x.teachers, absent) || madeFor(x)) : (listHas(x.teachers, absent) && !x.archived));
+  const snap = end ? await db.collection("students").get()
+    : await db.collection("students").where("teachers", "array-contains", absent).get();
+  const students = snap.docs.map((d) => Object.assign({ id: d.id }, d.data())).filter(inScope);
   const changed = [];
   const skipped = [];
   for (const st of students) {
@@ -1914,17 +1938,16 @@ app.post("/tutors/:uid/cover", wrap(async (req, res) => {
       if (mine && toDate(mine.until).getTime() >= until.getTime()) continue; // already covered at least that long
       next = current.filter((c) => c.uid !== by);
       if (next.length >= COVER_MAX_ENTRIES) { skipped.push({ id: st.id, name: st.name, reason: "already has " + COVER_MAX_ENTRIES + " cover teachers" }); continue; }
-      next.push({ uid: by, until: TS.fromDate(until) });
+      next.push({ uid: by, until: TS.fromDate(until), for: absent });
     }
     await db.collection("students").doc(st.id).update({ cover: next, updatedAt: TS.now() });
     await restampStudent(st.id);
     changed.push({ id: st.id, name: st.name });
   }
 
-  const groupsSnap = await db.collection("groups").where("teachers", "array-contains", absent).get();
-  const groups = groupsSnap.docs.map((d) => Object.assign({ id: d.id }, d.data()))
-    .filter((g) => !me.orgId || !g.orgId || g.orgId === me.orgId)
-    .filter((g) => !g.archived);
+  const groupsSnap = end ? await db.collection("groups").get()
+    : await db.collection("groups").where("teachers", "array-contains", absent).get();
+  const groups = groupsSnap.docs.map((d) => Object.assign({ id: d.id }, d.data())).filter(inScope);
   const changedGroups = [];
   for (const g of groups) {
     const current = (Array.isArray(g.cover) ? g.cover : []).filter((c) => c && c.uid);
@@ -1938,7 +1961,7 @@ app.post("/tutors/:uid/cover", wrap(async (req, res) => {
       if (mine && toDate(mine.until).getTime() >= until.getTime()) continue;
       next = current.filter((c) => c.uid !== by);
       if (next.length >= COVER_MAX_ENTRIES) { skipped.push({ id: g.id, name: g.name, group: true, reason: "already has " + COVER_MAX_ENTRIES + " cover teachers" }); continue; }
-      next.push({ uid: by, until: TS.fromDate(until) });
+      next.push({ uid: by, until: TS.fromDate(until), for: absent });
     }
     await db.collection("groups").doc(g.id).update({ cover: next, updatedAt: TS.now() });
     await restampMany(Array.isArray(g.members) ? g.members : []);

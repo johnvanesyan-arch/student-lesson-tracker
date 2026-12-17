@@ -85,7 +85,7 @@ before they first sign in, so they don't open an empty app.
 
 ## How the script was tested (emulators, 17 Dec 2026)
 
-`functions/test/phase3.test.js`, 5 tests (44 in all with Phase 0 and 2):
+`functions/test/phase3.test.js`, 5 tests (48 in all with Phase 0 and 2):
 
 - End to end through the real API. A co-tutor is assigned one student while still a tutor and still
   sees everything. Dry run: nothing changes. After `--apply`, with the same sign-in token, they see

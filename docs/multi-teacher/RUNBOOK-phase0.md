@@ -117,7 +117,7 @@ In a second terminal:
 cd functions && npm test
 ```
 
-Expected: `# pass 44`, `# fail 0` (13 Phase 0, 26 Phase 2 including cover, 5 Phase 3). The rules tests (`docs/multi-teacher/tests`,
+Expected: `# pass 48`, `# fail 0` (13 Phase 0, 30 Phase 2 including cover, 5 Phase 3). The rules tests (`docs/multi-teacher/tests`,
 `npm test`) need the same emulator and give `# pass 24`.
 
 ## Known limits
