@@ -548,6 +548,52 @@ async function dropFutureLessons(studentId) {
   return count;
 }
 
+/* ---------- archiving ---------- */
+// An archived student has stopped, so their upcoming lessons come off the calendar.
+// They are cancelled, not deleted, and marked, so restoring the student brings back
+// the ones that are still in the future. Lessons that already happened are left for
+// the tutor to mark. An open request on a cancelled lesson is closed with it.
+async function cancelForArchive(studentId) {
+  const snap = await db.collection("lessons")
+    .where("student", "==", studentId).where("status", "==", "scheduled").get();
+  const now = Date.now();
+  const ops = [];
+  snap.docs.forEach((d) => {
+    const data = d.data();
+    const when = toDate(data.start);
+    if (!when || when.getTime() <= now) return;
+    const change = { status: "cancelled", cancelledByArchive: true, updatedAt: TS.now() };
+    if (data.requestStatus === "pending") {
+      Object.assign(change, { requestType: "", requestStart: null, requestNote: "", requestStatus: "" });
+    }
+    ops.push((batch) => batch.update(d.ref, change));
+  });
+  await commitChunks(ops);
+  return ops.length;
+}
+
+// Puts back the lessons that archiving cancelled, if they are still in the future.
+async function restoreAfterArchive(studentId) {
+  const snap = await db.collection("lessons")
+    .where("student", "==", studentId).where("cancelledByArchive", "==", true).get();
+  const now = Date.now();
+  const ops = [];
+  let restored = 0;
+  snap.docs.forEach((d) => {
+    const data = d.data();
+    const when = toDate(data.start);
+    const future = !!when && when.getTime() > now && data.status === "cancelled";
+    const change = { cancelledByArchive: FieldValue.delete(), updatedAt: TS.now() };
+    if (future) {
+      change.status = "scheduled";
+      restored += 1;
+    }
+    ops.push((batch) => batch.update(d.ref, change));
+  });
+  await commitChunks(ops);
+  return restored;
+}
+
 /* ---------- groups ---------- */
 
 function cleanUrl(value) {
@@ -936,6 +982,10 @@ async function runHourly(timeZone) {
     map[s.id] = s;
   });
   await movePrivateFields(students);
+  // Students archived before archiving cancelled their lessons still have some booked.
+  for (const s of students) {
+    if (s.archived) await cancelForArchive(s.id);
+  }
 
   // Groups first, so a group time wins over an individual weekly time at the same moment.
   const groupsSnap = await db.collection("groups").get();
@@ -1358,6 +1408,8 @@ app.patch("/students/:id", wrap(async (req, res) => {
   const slotsChanged = JSON.stringify(current.slots || []) !== JSON.stringify(next.slots);
   const nameChanged = current.name !== next.name;
   const pausedChanged = !!current.paused !== !!next.paused;
+  const archivedNow = !current.archived && !!next.archived;
+  const restoredNow = !!current.archived && !next.archived;
   if (slotsChanged && !req.body.allowClash) {
     for (const slot of next.slots || []) {
       const names = await weeklyClash(slot.day, slot.time, { studentId: current.id });
@@ -1397,6 +1449,11 @@ app.patch("/students/:id", wrap(async (req, res) => {
   const student = await getStudent(current.id);
   const timeZone = await appTimezone();
 
+  let lessonsCancelled = 0;
+  let lessonsRestored = 0;
+  if (archivedNow) lessonsCancelled = await cancelForArchive(current.id);
+  // Put back before the weekly times are filled in below, so they are not booked twice.
+  if (restoredNow) lessonsRestored = await restoreAfterArchive(current.id);
   if (slotsChanged) {
     await dropFutureLessons(student.id);
     await clearSkips(student.id);
@@ -1422,7 +1479,7 @@ app.patch("/students/:id", wrap(async (req, res) => {
   }
   await generateForStudent(student, timeZone);
   await generateForStudentGroups(student, timeZone);
-  res.json({ student: await studentResponse(current.id) });
+  res.json({ student: await studentResponse(current.id), lessonsCancelled: lessonsCancelled, lessonsRestored: lessonsRestored });
 }));
 
 app.delete("/students/:id", wrap(async (req, res) => {

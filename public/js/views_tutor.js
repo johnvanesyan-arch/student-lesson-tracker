@@ -2309,11 +2309,20 @@ export async function renderTutor(root, user, boot) {
     } else if (act === "archive-student" || act === "restore-student") {
       const archived = act === "archive-student";
       const s = byId(id);
-      if (archived && !confirmAction("Archive " + (s ? s.name : "this student") + "? They are taken off this page, no new lessons are booked, and they stop getting reminders. Nothing is deleted and you can bring them back.")) return;
+      const upcoming = state.scheduledLessons.filter((l) => {
+        const d = toDate(l.start);
+        return l.student === id && d && d.getTime() > Date.now();
+      }).length;
+      const lessonsText = upcoming
+        ? " Their " + upcoming + " upcoming " + plural(upcoming, "lesson is", "lessons are") + " cancelled and come back if you restore them."
+        : "";
+      if (archived && !confirmAction("Archive " + (s ? s.name : "this student") + "? They are taken off this page, no new lessons are booked, and they stop getting reminders." + lessonsText + " Nothing is deleted and you can bring them back.")) return;
       btn.disabled = true;
       try {
-        await api("PATCH", "/api/students/" + id, { archived: archived });
-        toast(archived ? "Student archived" : "Student restored");
+        const res = await api("PATCH", "/api/students/" + id, { archived: archived });
+        const n = archived ? res.lessonsCancelled : res.lessonsRestored;
+        toast((archived ? "Student archived" : "Student restored") +
+          (n ? " · " + n + " " + plural(n, "lesson", "lessons") + (archived ? " cancelled" : " put back") : ""));
         load();
       } catch (err) {
         toast(err.message, "error");

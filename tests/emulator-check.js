@@ -197,6 +197,38 @@ async function main() {
   const rem = (await db.collection("notifications").where("user", "==", annUid).get()).docs.map((d) => d.data()).filter((n) => n.dedupeKey === "rem:0.5:" + soonLesson.id);
   check("half-hour reminder sent", rem.length === 1, rem.length);
 
+  // ---- 4. archiving takes upcoming lessons off the calendar, restoring puts them back
+  const scheduledOf = async (id) => (await db.collection("lessons").where("student", "==", id).where("status", "==", "scheduled").get()).docs.map((d) => Object.assign({ id: d.id }, d.data()));
+  const eve = (await call("POST", "/students", { name: "Eve", bought: 10, remaining: 10, perWeek: 1, threshold: 1, slots: [{ day: 2, time: "09:41", duration: 60 }], allowClash: true }, T)).body.student.id;
+  const evePast = (await call("POST", "/lessons", { studentId: eve, start: new Date(Date.now() - 6 * 3600000).toISOString(), allowClash: true }, T)).body.lesson.id;
+  const eveManual = (await call("POST", "/lessons", { studentId: eve, start: new Date(Date.now() + 5 * 86400000 + 2 * 3600000).toISOString(), allowClash: true }, T)).body.lesson.id;
+  const eveInvite = (await call("POST", "/students/" + eve + "/invite", {}, T)).body.token;
+  await call("POST", "/invite/" + eveInvite + "/register", { email: "eve@x.test", password: "password1" });
+  const E = await signIn("eve@x.test", "password1");
+  await call("POST", "/lessons/" + eveManual + "/request", { type: "cancel", note: "away" }, E);
+  const before = await scheduledOf(eve);
+  const futureBefore = before.filter((l) => l.start.toDate() > new Date()).length;
+  const arch = await call("PATCH", "/students/" + eve, { archived: true }, T);
+  const left = await scheduledOf(eve);
+  check("archive cancels every future lesson", arch.status === 200 && arch.body.lessonsCancelled === futureBefore && left.length === 1 && left[0].id === evePast, { futureBefore, cancelled: arch.body.lessonsCancelled, left: left.map((l) => l.id) });
+  const manualNow = (await db.collection("lessons").doc(eveManual).get()).data();
+  check("...marks them and closes an open request", manualNow.status === "cancelled" && manualNow.cancelledByArchive === true && manualNow.requestStatus === "", manualNow);
+  await call("POST", "/scheduler/run", {}, T);
+  check("scheduler books nothing for an archived student", (await scheduledOf(eve)).length === 1);
+  const restored = await call("PATCH", "/students/" + eve, { archived: false }, T);
+  const back = await scheduledOf(eve);
+  const times = back.map((l) => l.start.toDate().getTime());
+  check("restore puts the lessons back", restored.status === 200 && restored.body.lessonsRestored === futureBefore && back.length === before.length, { restored: restored.body.lessonsRestored, before: before.length, after: back.length });
+  check("...without booking any time twice", new Set(times).size === times.length);
+  check("...and clears the mark", (await db.collection("lessons").where("student", "==", eve).where("cancelledByArchive", "==", true).get()).empty);
+
+  // A student archived before this change still had lessons booked; the hourly job cancels them.
+  const old = (await call("POST", "/students", { name: "Old archived", bought: 3, remaining: 3, perWeek: 0, threshold: 0, slots: [] }, T)).body.student.id;
+  await call("POST", "/lessons", { studentId: old, start: new Date(Date.now() + 2 * 86400000).toISOString(), allowClash: true }, T);
+  await db.collection("students").doc(old).update({ archived: true });
+  await call("POST", "/scheduler/run", {}, T);
+  check("lessons of an already archived student are cancelled by the scheduler", (await scheduledOf(old)).length === 0);
+
   // delete removes private
   await call("DELETE", "/students/" + legacy.id, null, T);
   check("delete removes private doc", !(await db.collection("studentPrivate").doc(legacy.id).get()).exists);
