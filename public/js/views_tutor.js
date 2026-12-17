@@ -25,7 +25,8 @@ export async function renderTutor(root, user, boot) {
     weekStart: mondayOf(new Date()), weekLessons: [],
     reportMonth: monthStart(new Date()), reportLessons: [],
     payments: [], moneyLoaded: false, currency: "AED", timezone: "", packageStarts: {}, referrals: [], unmarked: [], unmarkedLoaded: false, cacheUsed: false, archivedView: { students: false, groups: false },
-    groups: [], groupsLoaded: false
+    groups: [], groupsLoaded: false,
+    attn: ""
   };
   const unsubs = [];
   let timer = null;
@@ -416,22 +417,12 @@ export async function renderTutor(root, user, boot) {
 
     const pending = state.lessons.filter((l) => l.requestStatus === "pending");
     const unread = state.notifications.filter((n) => !n.read).length;
-    const activeStudents = state.students.filter((s) => !s.paused && !s.archived);
-    const dueCount = activeStudents.filter(needsPackage).length;
-    const week = displayItems(upcoming().filter((l) => toDate(l.start).getTime() < Date.now() + 7 * 86400000)).length;
-    const lessonsLeft = activeStudents.reduce((sum, s) => sum + compute(s).remaining, 0);
 
     let html = headerHtml(user, unread, '<button class="btn ghost small" data-act="settings">Settings</button>') + offlineBarHtml();
     html += '<div class="wrap">';
     // The day's lessons come first on the home tab: marking them done is the most frequent job.
     if (state.tab === "students") html += todayPanelHtml();
-    html += alertsHtml(pending);
-    html += '<div class="stats">' +
-      stat(activeStudents.length, plural(activeStudents.length, "Active student", "Active students"), "") +
-      stat(lessonsLeft, "Lessons left in total", "") +
-      stat(dueCount, "Need a new package", dueCount ? "danger" : "") +
-      stat(week, "Lessons in the next 7 days", "") +
-      "</div>";
+    html += attentionHtml(pending);
     html += '<nav class="tabs">' +
       tabHtml("students", "Students", state.students.filter((s) => !s.archived).length, false) +
       tabHtml("groups", "Groups", state.groups.filter((g) => !g.archived).length, false) +
@@ -467,24 +458,40 @@ export async function renderTutor(root, user, boot) {
       esc(label) + '<span class="pill' + (hot ? " hot" : "") + '">' + count + "</span></button>";
   }
 
-  function alertsHtml(pending) {
-    let html = "";
-    const due = sortedStudents().filter(needsPackage);
-    if (due.length) {
-      html += '<div class="alert"><h2>' + due.length + " " + plural(due.length, "student needs", "students need") + " a new package</h2><ul>" +
-        due.map((s) => {
-          const c = compute(s);
-          const left = c.remaining <= 0 ? "no lessons left" : c.remaining + " " + plural(c.remaining, "lesson", "lessons") + " left";
-          return '<li><button class="linkish" data-act="details" data-id="' + s.id + '">' + esc(s.name) + "</button> — " + left +
-            (c.finish ? " · runs out " + fmtDateInZone(c.finish, state.timezone) : "") + "</li>";
-        }).join("") + "</ul></div>";
-    }
-    if (pending.length) {
-      html += '<div class="alert warn"><h2>' + pending.length + " open " + plural(pending.length, "request", "requests") + '</h2><ul>' +
-        pending.map((l) => {
-          const s = studentOf(l);
-          return "<li>" + esc(s ? s.name : "Student") + " — " + (l.requestType === "cancel" ? "cancel" : "move") + " " + fmtDateTime(l.start) + "</li>";
-        }).join("") + "</ul></div>";
+  // One row of counts that need the tutor's attention. "Need a package" and "ending soon" open a
+  // list of names right here; the others jump to the tab where the work is done.
+  function attentionHtml(pending) {
+    if (!state.students.length) return "";
+    const live = sortedStudents().filter((s) => !s.paused && !s.archived);
+    const due = live.filter(needsPackage);
+    const soon = live.filter((s) => compute(s).status === "soon");
+    const unpaid = state.moneyLoaded ? state.payments.filter((p) => !p.paid) : [];
+    const unpaidTotal = unpaid.reduce((n, p) => n + (Number(p.amount) || 0), 0);
+    const messages = state.notifications.filter((n) => n.type === "message" && !n.read).length;
+
+    const chip = (cls, act, attrs, num, label, expanded) =>
+      '<button type="button" class="chipbtn ' + cls + '" data-act="' + act + '" ' + attrs +
+      (expanded === undefined ? "" : ' aria-expanded="' + expanded + '"') + "><b>" + num + "</b> " + esc(label) + "</button>";
+
+    let chips = "";
+    if (due.length) chips += chip("hot", "attn", 'data-key="due"', due.length, "need a package", state.attn === "due");
+    if (pending.length) chips += chip("hot", "tab", 'data-tab="requests"', pending.length, plural(pending.length, "request", "requests"));
+    if (unpaid.length) chips += chip("warn", "tab", 'data-tab="reports"', unpaidTotal > 0 ? money(unpaidTotal) : unpaid.length, "unpaid");
+    if (messages) chips += chip("", "tab", 'data-tab="requests"', messages, plural(messages, "new message", "new messages"));
+    if (soon.length) chips += chip("", "attn", 'data-key="soon"', soon.length, "ending soon", state.attn === "soon");
+
+    if (!chips) return '<p class="attn-ok">Nothing needs your attention right now.</p>';
+
+    let html = '<div class="attn">' + chips + "</div>";
+    const open = state.attn === "due" ? due : state.attn === "soon" ? soon : [];
+    if (open.length) {
+      html += '<div class="panel attn-list">' + open.map((s) => {
+        const c = compute(s);
+        const left = c.remaining <= 0 ? "no lessons left" : c.remaining + " " + plural(c.remaining, "lesson", "lessons") + " left";
+        return '<div class="row"><div class="row-main"><div class="row-title"><button type="button" class="namelink" data-act="details" data-id="' + esc(s.id) + '">' + esc(s.name) + "</button></div>" +
+          '<div class="row-sub">' + left + (c.finish ? " \u00b7 runs out " + esc(fmtDateInZone(c.finish, state.timezone)) : "") + "</div></div>" +
+          '<div class="row-actions"><button type="button" class="btn small primary" data-act="package" data-id="' + esc(s.id) + '">New package</button></div></div>';
+      }).join("") + "</div>";
     }
     return html;
   }
@@ -2286,6 +2293,10 @@ export async function renderTutor(root, user, boot) {
       if (state.tab === "schedule") load();
       else if (state.tab === "reports") loadReport();
       else if (state.tab === "groups") loadGroups();
+      render();
+    } else if (act === "attn") {
+      const key = btn.getAttribute("data-key");
+      state.attn = state.attn === key ? "" : key;
       render();
     } else if (act === "toggle-archived") {
       const kind = btn.getAttribute("data-kind") || "students";
