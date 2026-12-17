@@ -12,7 +12,7 @@
 > | # | Step | Where |
 > |---|---|---|
 > | 1 | Backup, uid, tutor list, org id, credentials, `firebase.json` check | "Before you start" below |
-> | 2 | Indexes; wait for all 12 *Enabled* | step 1 below |
+> | 2 | Indexes; wait for all 14 *Enabled* | step 1 below |
 > | 3 | Functions (Phase 0 + Phase 2 server). **Add no staff yet** | step 2 below |
 > | 4 | Backfill dry run, apply, run again (`wrote 0 records`) | steps 3–4 below |
 > | 5 | Rules | `RUNBOOK-phase2.md`, deploy step 1 |
@@ -55,7 +55,7 @@ What Phase 0 ships:
 firebase deploy --only firestore:indexes --project student-lesson-tracker-e42f5
 ```
 
-Wait until all 12 show *Enabled* in the console (Firestore → Indexes). The 6 old ones are unchanged.
+Wait until all 14 show *Enabled* in the console (Firestore → Indexes). The 7 live ones are unchanged.
 
 ### 2. Server code (stamping; on this branch also the Phase 2 server)
 
@@ -120,8 +120,8 @@ In a second terminal:
 cd functions && npm test
 ```
 
-Expected: `# pass 48`, `# fail 0` (13 Phase 0, 30 Phase 2 including cover, 5 Phase 3). The rules tests (`docs/multi-teacher/tests`,
-`npm test`) need the same emulator and give `# pass 24`.
+Expected: `# pass 50`, `# fail 0` (13 Phase 0, 32 Phase 2 including cover and private fields, 5 Phase 3). The rules tests (`docs/multi-teacher/tests`,
+`npm test`) need the same emulator and give `# pass 25` (17 rules, 8 old proposal). The live code's own check is `tests/emulator-check.js` (see its header).
 
 ## Known limits
 

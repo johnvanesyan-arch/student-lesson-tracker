@@ -34,11 +34,44 @@ function listen(q, cb) {
   });
 }
 
+// Private fields live in studentPrivate (tutors only) and are added to each student
+// here, so the tutor screens read them as before.
+const PRIVATE_FIELDS = ["note", "phone"];
+
 export function watchStudents(isTutor, uid, cb) {
-  const q = isTutor
-    ? query(collection(db, "students"), ...scope(), orderBy("name"))
-    : query(collection(db, "students"), where("user", "==", uid));
-  return listen(q, cb);
+  if (!isTutor) return listen(query(collection(db, "students"), where("user", "==", uid)), cb);
+  let students = null;
+  let privateById = {};
+  // Only the owner reads studentPrivate (tutor notes and phone numbers); a teacher's
+  // students come without them.
+  const owner = who.role !== "teacher";
+  const emit = () => {
+    if (!students) return;
+    cb(students.map((s) => {
+      const p = privateById[s.id] || {};
+      const out = Object.assign({}, s);
+      // A student not moved over yet still has the fields on its own record.
+      PRIVATE_FIELDS.forEach((k) => { out[k] = owner ? (p[k] !== undefined ? p[k] : (s[k] || "")) : ""; });
+      return out;
+    }));
+  };
+  const stopStudents = listen(query(collection(db, "students"), ...scope(), orderBy("name")), (list) => {
+    students = list;
+    emit();
+  });
+  if (!owner) return stopStudents;
+  const stopPrivate = onSnapshot(collection(db, "studentPrivate"), (snap) => {
+    const next = {};
+    snap.docs.forEach((d) => { next[d.id] = d.data(); });
+    privateById = next;
+    emit();
+  }, (err) => {
+    console.error("live update failed:", err.message);
+  });
+  return () => {
+    stopStudents();
+    stopPrivate();
+  };
 }
 
 export function watchLessons(isTutor, uid, cb) {
@@ -52,8 +85,13 @@ export function watchLessons(isTutor, uid, cb) {
   return listen(q, cb);
 }
 
-export function watchLessonsByStatus(status, cb) {
-  return listen(query(collection(db, "lessons"), ...scope(), where("status", "==", status)), cb);
+// With `since`, only lessons last changed on or after that date. The tutor screen uses
+// this for done lessons, which otherwise grow by every lesson ever taught.
+export function watchLessonsByStatus(status, cb, since) {
+  const q = since
+    ? query(collection(db, "lessons"), ...scope(), where("status", "==", status), where("updatedAt", ">=", since))
+    : query(collection(db, "lessons"), ...scope(), where("status", "==", status));
+  return listen(q, cb);
 }
 
 export async function fetchScheduledForStudent(studentId) {

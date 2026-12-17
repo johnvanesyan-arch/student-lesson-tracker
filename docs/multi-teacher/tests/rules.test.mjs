@@ -83,6 +83,7 @@ before(async () => {
     await put("payments/p1", { student: "s1", user: "u1", amount: 600, paid: false, orgId: ORG });
     await put("config/vapid", { publicKey: "pub", privateKey: "secret" });
     await put("orgs/" + ORG, { name: "School" });
+    await put("studentPrivate/s1", { note: "tutor note", phone: "+971 1" });
     await put("groups/g1", { name: "Group", members: ["s1", "s2"], orgId: ORG, teacherIds: ["t1"] });
   });
 });
@@ -162,6 +163,8 @@ test("B2 teacher lesson queries (window, by status, per student, range)", async 
   assert.deepEqual(ids(done), ["l1done"]);
   const per = await assertSucceeds(getDocs(query(collection(d, "lessons"), ...base, where("student", "==", "s1"), where("status", "==", "scheduled"), orderBy("start"), limit(20))));
   assert.deepEqual(ids(per), ["l1"]);
+  // Done lessons changed since a date (the live app's query, scoped for a teacher).
+  await assertSucceeds(getDocs(query(collection(d, "lessons"), ...base, where("status", "==", "done"), where("updatedAt", ">=", new Date("2026-01-01")))));
 });
 
 test("B3 teacher history queries (package starts, per student)", async () => {
@@ -258,4 +261,12 @@ test("C4 a student cannot read another student's data", async () => {
   await assertFails(getDoc(doc(d, "lessons/l2")));
   await assertFails(getDocs(query(collection(d, "students"), where("user", "==", "u2"))));
   await assertFails(getDocs(teacherStudents(d, "u1")));
+});
+
+test("C5 studentPrivate (notes, phone): the owner reads it; a teacher and a student cannot", async () => {
+  await assertSucceeds(getDoc(doc(db("owner"), "studentPrivate/s1")));
+  await assertSucceeds(getDocs(collection(db("owner"), "studentPrivate")));
+  await assertFails(getDoc(doc(db("t1"), "studentPrivate/s1")));
+  await assertFails(getDocs(collection(db("t1"), "studentPrivate")));
+  await assertFails(getDoc(doc(db("u1"), "studentPrivate/s1")));
 });

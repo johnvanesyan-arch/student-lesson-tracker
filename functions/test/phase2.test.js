@@ -547,3 +547,34 @@ test("cover all skips archived students and groups when adding", async () => {
   assert.deepEqual(r.body.changed, []);
   assert.deepEqual(r.body.groups, []);
 });
+
+/* ---------- merged with the live code (studentPrivate) ---------- */
+
+test("private fields: the owner gets notes and phone; a teacher gets them blank from every route", async () => {
+  await db.doc("studentPrivate/sA").set({ note: "tutor note", phone: "+971 1" });
+  const own = await call("owner", "GET", "/students/sA");
+  assert.equal(own.body.student.note, "tutor note");
+  assert.equal(own.body.student.phone, "+971 1");
+  const t = await call("tA", "GET", "/students/sA");
+  assert.equal(t.status, 200);
+  assert.equal(t.body.student.note, "");
+  assert.equal(t.body.student.phone, "");
+  const done = await call("tA", "POST", "/students/sA/lesson-done", { lessonId: "lA_own" });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.equal(done.body.student.note, "");
+  assert.equal(done.body.student.phone, "");
+  // History written inside the new transactions still carries org and teachers.
+  const h = (await db.collection("history").where("student", "==", "sA").get()).docs.map((d) => d.data());
+  assert.ok(h.length && h.every((x) => x.orgId === "org1" && Array.isArray(x.teacherIds) && x.teacherIds.indexOf("tA") !== -1));
+});
+
+test("a new student's private fields go to studentPrivate, with access fields on the record", async () => {
+  const r = await call("owner", "POST", "/students", { name: "New", bought: 4, remaining: 4, perWeek: 0, threshold: 1, note: "n", phone: "p", teachers: ["tA"], amount: "0", slots: [] });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const id = r.body.student.id;
+  const s = await get("students/" + id);
+  assert.equal(s.note, undefined);
+  assert.deepEqual(s.teacherIds, ["tA"]);
+  assert.equal(s.orgId, "org1");
+  assert.equal((await get("studentPrivate/" + id)).note, "n");
+});

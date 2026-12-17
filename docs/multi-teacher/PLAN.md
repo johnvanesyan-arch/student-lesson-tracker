@@ -522,7 +522,7 @@ Hiding is presentation only; the API refuses these actions in any case (section 
 
 `students/{id}.cover = [{ uid, until }]`, set by the owner. While `until` is in the future, the uid is
 part of `teacherIds` (section 4.1), so the cover teacher sees exactly that student. The scheduler
-removes expired entries within 5 minutes and restamps.
+removes expired entries within an hour (the hourly part of the scheduler, since the merge with the live code on 17 Dec 2026) and restamps. Server actions check the end date themselves, so the substitute cannot act after it; only reading through the database can last up to that hour.
 
 **Built in Phase 2:** the `cover` field, its place in `accessFor`, `canActOnLesson` honouring active
 cover (individual lessons only; group lessons stay with the group's teachers, section 4.4), and the
@@ -583,6 +583,22 @@ student's own teachers and cover), their links and materials (`teachesStudent`),
 link (owner only, as for the group's own teachers).
 
 ---
+
+## 11b. Merged with the live code (17 Dec 2026)
+
+Production had moved on from the code this plan started from: branch `claude/laughing-babbage-u4snyz`
+(deployed 17 Dec 06:08 UTC) keeps tutor notes and phone numbers in `studentPrivate`, changes lesson
+counts inside transactions, cancels an archived student's lessons, splits the scheduler into a
+5-minute part (reminders, summaries) and an hourly part (weekly lessons, package alerts), and runs the
+functions in `me-central1`. It was merged into this branch. What that means for multi-teacher:
+
+- **Teachers get no notes or phone numbers.** `studentPrivate` is owner-only in the rules, and the API
+  blanks both fields for teachers. (Before the merge a teacher could read both on the student record.)
+  If teachers need the phone, that is a separate change: a teacher-readable field or an API route.
+- History lines written inside the new transactions carry `orgId` and `teacherIds`.
+- Clash checks on reschedule requests and approvals use the student's teachers and cover.
+- Cover expiry runs in the hourly part (section 11).
+- One more index: lessons `orgId, teacherIds, status, updatedAt` (the teacher's done-lessons query).
 
 ## 12. Rollout
 
@@ -674,7 +690,7 @@ Each phase is deployable and reversible on its own.
 7. Teacher marks a lesson done: the student's lessons left drop by one, history gets an entry, the student is notified.
 8. A student of teacher A sends a reschedule request: A and the owner get it, teacher B does not.
 9. Owner removes the teacher from a student: the student disappears from the teacher's open app within seconds.
-10. Cover: owner adds cover in Details; the substitute sees the student at once and can mark their individual lesson done; "End now" removes the student from the substitute's open app. The automatic end (within 5 minutes of the last day) is covered by the automated tests; the screen only offers whole days.
+10. Cover: owner adds cover in Details; the substitute sees the student at once and can mark their individual lesson done; "End now" removes the student from the substitute's open app. The automatic end (within an hour of the last day) is covered by the automated tests; the screen only offers whole days.
 11. Teacher logs out: `localStorage` has no `lesson-app-cache-tutor`.
 
 ---

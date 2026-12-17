@@ -47,7 +47,7 @@ ships cover with everything else. Do checks 10, 10b and 10c (table below) as par
 | 10b | A group the teacher does not teach → Details → Cover → Add cover. Then End now | As in step 11 below |
 | 10c | Settings → Staff accounts → **Cover…** next to a teacher who has a group → another teacher → Cover all. Then End now in the same dialog | The message names students *and* groups ("now covers 2 students and 1 group"); the substitute gets one notification; after End now, "Cover ended for …" names the same counts |
 
-   Automatic end of cover (within 5 minutes after the last day, for students and groups) is covered by
+   Automatic end of cover (within an hour after the last day, for students and groups) is covered by
    the automated tests; you can also see it the morning after a short cover.
 
 **Rollback (case B):** first **end every group cover** (each group's Details → End now, or "Cover…" →
@@ -76,7 +76,7 @@ student) until something else recalculates that list. Student cover can stay: ev
 | 11 | Teacher signs out | The device keeps no copy of the student list (DevTools → Application → Local Storage: no `lesson-app-cache-tutor`; skip if you can't open DevTools) |
 
 Check 6 (a teacher asking the API for another teacher's student gets 404) and the automatic end of
-cover, student and group (within 5 minutes after the last day), are covered by the automated tests.
+cover, student and group (within an hour after the last day), are covered by the automated tests.
 Settings → Cover… for a whole teacher now covers their groups as well as their own students.
 
 If any check fails, stop here and remove the teacher (Settings → Remove). Nothing else depends on them.
@@ -130,7 +130,7 @@ before they first sign in, so they don't open an empty app.
 
 ## How the script was tested (emulators, 17 Dec 2026)
 
-`functions/test/phase3.test.js`, 5 tests (48 in all with Phase 0 and 2):
+`functions/test/phase3.test.js`, 5 tests (50 in all with Phase 0 and 2):
 
 - End to end through the real API. A co-tutor is assigned one student while still a tutor and still
   sees everything. Dry run: nothing changes. After `--apply`, with the same sign-in token, they see

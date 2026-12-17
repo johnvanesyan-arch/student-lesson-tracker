@@ -69,6 +69,13 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // The tutor's notes about a student and the student's phone number (live since
+    // 16 Dec 2026). Owner only: a teacher gets neither, a student never.
+    match /studentPrivate/{id} {
+      allow read: if isTutor();
+      allow write: if false;
+    }
+
     match /lessons/{id} {
       allow read: if isTutor() || isAssignedTeacher(resource.data) || isMine(resource.data);
       allow write: if false;
