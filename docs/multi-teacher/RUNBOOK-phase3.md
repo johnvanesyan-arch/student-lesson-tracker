@@ -26,10 +26,11 @@ role (step 12c).
 | 7 | Mark one of their lessons done | Lessons left drops by one; Details → Package history has the entry; the student gets a notification |
 | 8 | A student of this teacher asks to move a lesson | The teacher and you both get the request; no other teacher does |
 | 9 | Owner unticks the teacher on one student | That student disappears from the teacher's open app within seconds |
+| 10 | Owner: the student's Details → Cover → choose the teacher, a last day → Add cover. Then End now | The teacher sees the student at once (card says "You cover until …") and can mark their lesson done; after End now the student disappears from their app |
 | 11 | Teacher signs out | The device keeps no copy of the student list (DevTools → Application → Local Storage: no `lesson-app-cache-tutor`; skip if you can't open DevTools) |
 
-Checks 6 (a teacher asking the API for another teacher's student gets 404) and 10 (cover expiry) are
-covered by the automated tests. Check 10 needs a cover screen, which doesn't exist yet.
+Check 6 (a teacher asking the API for another teacher's student gets 404) and the automatic end of
+cover (within 5 minutes after the last day) are covered by the automated tests.
 
 If any check fails, stop here and remove the teacher (Settings → Remove). Nothing else depends on them.
 
@@ -76,8 +77,7 @@ before they first sign in, so they don't open an empty app.
 
 ## Not covered yet
 
-- **Cover teachers:** there's no screen. Interim: tick the substitute as a teacher of the student, and
-  untick them afterwards.
+- **Cover for all of one teacher's students at once:** not built; set cover per student in Details.
 - **Group call link:** owner only. A group's teacher sees it read-only.
 - **Phase 4** (limits the owner to their own org; needed only for SaaS) is separate. Don't start it
   until no device runs the pre-Phase-2 app.

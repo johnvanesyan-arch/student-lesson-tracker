@@ -69,8 +69,7 @@ steps 11–12). Do them one person at a time.
 
 ## Known limits
 
-- **Cover teachers** (D10): data, access and expiry work; there is no screen to set cover yet. Interim:
-  add the substitute as a teacher of the student, and remove them afterwards.
+- **Cover teachers** (D10): set per student in Details → Cover (added after Phase 2; see PLAN section 11).
 - **Group call link** stays owner-only (PLAN 8.2). A group's teacher sees it read-only and can manage the
   group's materials.
 - **Hiding is presentation only.** Every owner-only action is refused by the server for teachers in any
@@ -78,7 +77,7 @@ steps 11–12). Do them one person at a time.
 
 ## How this was tested (emulators, 17 Dec 2026)
 
-- `functions`: `npm test` → 33 pass (13 Phase 0, 20 Phase 2). Mutation check: breaking visibility,
+- `functions`: `npm test` → 33 pass (13 Phase 0, 20 Phase 2); 40 with the Phase 3 script and cover tests added later. Mutation check: breaking visibility,
   per-lesson permission, notification targeting, clash scoping or cover expiry each made tests fail.
 - Rules: `docs/multi-teacher/tests` → 16 pass against the root `firestore.rules`; the old-proposal
   suite (8) still passes.

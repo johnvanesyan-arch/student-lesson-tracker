@@ -46,13 +46,23 @@ export async function renderTutor(root, user, boot) {
 
   // Whether this user may act on a lesson (PLAN section 4.4): a group lesson belongs to the
   // group's teachers, an individual lesson to the student's own teachers and active cover.
-  function coverActive(s) {
+  // Nested dates are not converted by data.js, so cover.until is a Firestore Timestamp when it
+  // comes from the database, and an ISO string when it comes back from the API.
+  function coverUntil(c) {
+    if (!c || !c.until) return null;
+    return typeof c.until.toDate === "function" ? c.until.toDate() : toDate(c.until);
+  }
+
+  function activeCoverOf(s) {
     const now = Date.now();
-    return (Array.isArray(s && s.cover) ? s.cover : []).some((c) => {
-      // Nested dates are not converted by data.js, so cover.until is still a Firestore Timestamp.
-      const until = c && c.until && typeof c.until.toDate === "function" ? c.until.toDate() : c && toDate(c.until);
-      return c && c.uid === user.uid && until && until.getTime() > now;
+    return (Array.isArray(s && s.cover) ? s.cover : []).filter((c) => {
+      const until = coverUntil(c);
+      return c && c.uid && until && until.getTime() > now;
     });
+  }
+
+  function coverActive(s) {
+    return activeCoverOf(s).some((c) => c.uid === user.uid);
   }
 
   function teachesStudent(s) {
@@ -682,7 +692,7 @@ export async function renderTutor(root, user, boot) {
     const groupBadges = groupsOf(s.id).map((g) => '<span class="badge group">' + esc(g.name) + "</span>").join("");
     const referrer = s.referredBy ? byId(s.referredBy) : null;
     const referredBadge = referrer ? '<span class="badge accent">Referred by ' + esc(referrer.name) + "</span>" : "";
-    const account = (s.user ? '<span class="badge accent">Has account</span>' : '<span class="badge muted">No account yet</span>') + groupBadges + referredBadge;
+    const account = (s.user ? '<span class="badge accent">Has account</span>' : '<span class="badge muted">No account yet</span>') + groupBadges + referredBadge + coverBadges(s);
     const unpaid = state.payments.some((p) => p.student === s.id && !p.paid) ? '<span class="badge soon">Not paid</span>' : "";
     const noSchedule = c.perWeek <= 0 && !(Array.isArray(s.slots) && s.slots.length);
     const groupOnly = noSchedule && groupsOf(s.id).length > 0;
@@ -1629,6 +1639,7 @@ export async function renderTutor(root, user, boot) {
         metric(s.inviteEmail || "—", "invite email") +
       "</div>" +
       '<div class="section-title">Student account</div>' + accountHtml +
+      (owner ? '<div class="section-title">Cover</div>' + coverHtml(s) : "") +
       '<div class="section-title">Package history</div>' +
       (history.length
         ? '<div class="log-wrap"><table class="log"><thead><tr><th>Date</th><th>Change</th><th>Note</th><th class="num">Left</th></tr></thead><tbody>' +
@@ -1667,6 +1678,31 @@ export async function renderTutor(root, user, boot) {
           toast("Student deleted");
           modal.close();
           load();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      } else if (e.target.closest("[data-cover-add]")) {
+        const who = modal.form.querySelector("#coverWho").value;
+        const day = modal.form.querySelector("#coverUntil").value;
+        const p = day.split("-").map(Number);
+        const until = new Date(p[0], p[1] - 1, p[2], 23, 59, 0, 0);
+        if (!day || isNaN(until.getTime())) return toast("Choose the last day of the cover.", "error");
+        try {
+          await saveCover(s, activeCoverOf(s).concat([{ uid: who, until: until.toISOString() }]));
+          toast(staffName(who) + " now covers " + s.name);
+          modal.close();
+          openDetails(s.id);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      } else if (e.target.closest("[data-cover-remove]")) {
+        const uid = e.target.closest("[data-cover-remove]").getAttribute("data-cover-remove");
+        if (!confirmAction("End " + staffName(uid) + "'s cover of " + s.name + " now? They stop seeing " + s.name + " straight away.")) return;
+        try {
+          await saveCover(s, activeCoverOf(s).filter((c) => c.uid !== uid));
+          toast("Cover ended");
+          modal.close();
+          openDetails(s.id);
         } catch (err) {
           toast(err.message, "error");
         }
@@ -1911,6 +1947,48 @@ export async function renderTutor(root, user, boot) {
   }
 
   // Links and materials for a student who is not in a group.
+  /* ---------- cover (PLAN section 11) ---------- */
+
+  function staffName(uid) {
+    const t = state.staff.find((x) => x.uid === uid);
+    return t ? (t.name || t.email) : "a teacher";
+  }
+
+  function coverBadges(s) {
+    return activeCoverOf(s).map((c) => {
+      const label = c.uid === user.uid ? "You cover" : "Cover: " + staffName(c.uid);
+      return '<span class="badge soon">' + esc(label + " until " + fmtDate(coverUntil(c))) + "</span>";
+    }).join("");
+  }
+
+  function coverHtml(s) {
+    const active = activeCoverOf(s);
+    const own = Array.isArray(s.teachers) ? s.teachers : [];
+    const candidates = state.staff.filter((t) => !t.self && own.indexOf(t.uid) === -1 && !active.some((c) => c.uid === t.uid));
+    const day = (d) => toLocalInput(d).slice(0, 10);
+    let html = '<div class="panel" style="padding:14px">';
+    html += active.length
+      ? active.map((c) => '<div class="row"><div class="row-main"><div class="row-title">' + esc(staffName(c.uid)) + "</div>" +
+          '<div class="row-sub">until ' + esc(fmtDate(coverUntil(c))) + "</div></div>" +
+          '<div class="row-actions"><button type="button" class="btn small ghost" data-cover-remove="' + esc(c.uid) + '">End now</button></div></div>').join("")
+      : '<p class="hint">Nobody is covering. A cover teacher sees this student and runs their individual lessons until the date you choose; group lessons stay with the group\'s teacher.</p>';
+    if (!state.staffLoaded) return html + '<p class="hint">Staff list not loaded. Close and open this again.</p></div>';
+    if (!candidates.length) return html + '<p class="hint">No other staff account to choose. Add a teacher in Settings first.</p></div>';
+    html += '<div class="row2" style="margin-top:10px"><div class="field"><label for="coverWho">Who covers</label><select id="coverWho">' +
+        candidates.map((t) => '<option value="' + esc(t.uid) + '">' + esc(t.name || t.email) + (t.role === "tutor" ? " (owner account)" : "") + "</option>").join("") + "</select></div>" +
+      '<div class="field"><label for="coverUntil">Until (end of that day)</label><input id="coverUntil" type="date" min="' + day(new Date()) + '" max="' + day(new Date(Date.now() + 89 * 86400000)) + '" value="' + day(new Date(Date.now() + 6 * 86400000)) + '"></div></div>' +
+      '<button type="button" class="btn small primary" data-cover-add>Add cover</button>';
+    return html + "</div>";
+  }
+
+  // Sends the whole list; the server replaces the old one and updates who can see the student.
+  async function saveCover(s, list) {
+    const res = await api("POST", "/api/students/" + s.id + "/cover", {
+      cover: list.map((c) => ({ uid: c.uid, until: coverUntil(c).toISOString() }))
+    });
+    s.cover = res.cover || [];
+  }
+
   function personalLinksHtml(s) {
     const list = Array.isArray(s.materials) ? s.materials : [];
     // A teacher who sees this student only through a group reads these, but may not change them.

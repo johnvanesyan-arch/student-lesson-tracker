@@ -1759,6 +1759,55 @@ app.delete("/students/:id/materials/:materialId", wrap(async (req, res) => {
 }));
 
 // The personal video call link of a student who is not in a group.
+// Cover: another teacher takes a student until a date (PLAN section 11). The owner sends the
+// whole list; it replaces the old one. While an entry is active the cover teacher sees the
+// student and acts on their individual lessons; the scheduler removes it when it ends.
+const COVER_MAX_DAYS = 90;
+const COVER_MAX_ENTRIES = 5;
+
+app.post("/students/:id/cover", wrap(async (req, res) => {
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const student = await getStudent(req.params.id);
+  if (!student) return res.status(404).json({ error: "Student not found." });
+  const raw = Array.isArray(req.body.cover) ? req.body.cover : null;
+  if (!raw) return res.status(400).json({ error: "Send the cover list." });
+  if (raw.length > COVER_MAX_ENTRIES) return res.status(400).json({ error: "At most " + COVER_MAX_ENTRIES + " cover teachers at a time." });
+
+  const now = Date.now();
+  const byUid = {};
+  for (const entry of raw) {
+    const uid = cleanText(entry && entry.uid, 128);
+    const until = toDate(entry && entry.until);
+    if (!uid) return res.status(400).json({ error: "Choose who covers." });
+    if (!until || until.getTime() <= now) return res.status(400).json({ error: "The cover must end in the future." });
+    if (until.getTime() > now + COVER_MAX_DAYS * 86400000) {
+      return res.status(400).json({ error: "Cover can last " + COVER_MAX_DAYS + " days at most. For longer, make them one of the student's teachers." });
+    }
+    if (listHas(student.teachers, uid)) return res.status(400).json({ error: "That person already teaches " + student.name + "." });
+    if (!byUid[uid] || byUid[uid].getTime() < until.getTime()) byUid[uid] = until;
+  }
+  const valid = await validStaffIds(Object.keys(byUid), student.orgId || me.orgId);
+  if (valid.length !== Object.keys(byUid).length) return res.status(400).json({ error: "Cover must be a staff account of this school." });
+
+  const before = activeCover(student);
+  const cover = valid.map((uid) => ({ uid: uid, until: TS.fromDate(byUid[uid]) }));
+  await db.collection("students").doc(student.id).update({ cover: cover, updatedAt: TS.now() });
+  await restampStudent(student.id);
+
+  // Tell each new cover teacher which student they now have.
+  const timeZone = await appTimezone();
+  for (const c of cover) {
+    if (before.indexOf(c.uid) !== -1) continue;
+    await notifyUser(c.uid, {
+      type: "schedule",
+      title: "You are covering " + student.name,
+      body: "Until " + whenText(c.until.toDate(), timeZone) + ". They are in your students list now."
+    });
+  }
+  res.json({ cover: cover.map((c) => ({ uid: c.uid, until: iso(c.until) })) });
+}));
+
 app.post("/students/:id/link", wrap(async (req, res) => {
   const me = await requireStaff(req, res);
   if (!me) return;

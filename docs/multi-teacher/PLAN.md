@@ -516,7 +516,7 @@ Hiding is presentation only; the API refuses these actions in any case (section 
 
 ---
 
-## 11. Cover teachers (D10, decided 17 Dec 2026: data now, screen later)
+## 11. Cover teachers (D10, decided 17 Dec 2026: data now, screen later; screen built 17 Dec 2026)
 
 `students/{id}.cover = [{ uid, until }]`, set by the owner. While `until` is in the future, the uid is
 part of `teacherIds` (section 4.1), so the cover teacher sees exactly that student. The scheduler
@@ -534,8 +534,17 @@ and changes nothing.
 in the student form (D6), and remove them when the regular teacher is back. The effect is the same
 except that nothing expires on its own. Put a reminder in your calendar.
 
-**When the screen is built:** a "Cover" row in the student form (teacher + end date), an owner-only
-`POST /students/:id/cover` that calls `restampStudent`, and acceptance check 10 in section 14.
+**Built (17 Dec 2026):** owner-only `POST /students/:id/cover` (replaces the list; checks each entry:
+staff of the same org, not already the student's teacher, ends in the future and within 90 days, at
+most 5; then `restampStudent`; tells each new cover teacher once). In the app: a **Cover** section in
+the student's **Details** (who + last day, "End now"), and badges on the student card ("Cover: Anna
+until …", or "You cover until …" for the substitute). It sits in Details rather than the student
+form, as first planned, because it is a day-to-day action with its own save, separate from package and
+timetable edits.
+
+The 90-day limit is a choice, not a requirement: longer than that, the person is really one of the
+student's teachers. Not built: covering all of one teacher's students in one go (useful when a
+teacher is away); today that means one Details window per student.
 
 ---
 
@@ -629,7 +638,7 @@ Each phase is deployable and reversible on its own.
 7. Teacher marks a lesson done: the student's lessons left drop by one, history gets an entry, the student is notified.
 8. A student of teacher A sends a reschedule request: A and the owner get it, teacher B does not.
 9. Owner removes the teacher from a student: the student disappears from the teacher's open app within seconds.
-10. Cover with `until` 10 minutes ahead: the cover teacher sees the student, then stops seeing them at most 5 minutes after expiry. *Run when the cover screen is built; until then, set `cover` with an admin call on a test student to check the expiry step.*
+10. Cover: owner adds cover in Details; the substitute sees the student at once and can mark their individual lesson done; "End now" removes the student from the substitute's open app. The automatic end (within 5 minutes of the last day) is covered by the automated tests; the screen only offers whole days.
 11. Teacher logs out: `localStorage` has no `lesson-app-cache-tutor`.
 
 ---

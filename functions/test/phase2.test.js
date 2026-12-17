@@ -334,3 +334,44 @@ test("active cover lets the substitute act; expired cover is removed by the sche
   assert.deepEqual((await get("lessons/lB")).teacherIds, ["tB"]);
   assert.equal((await call("tA", "GET", "/students/sB")).status, 404);
 });
+
+test("owner sets cover: the substitute sees and teaches the student, is told once, and losing cover removes access", async () => {
+  const until = new Date(Date.now() + 2 * 86400000).toISOString();
+  const r = await call("owner", "POST", "/students/sB/cover", { cover: [{ uid: "tA", until: until }] });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tA", "tB"]);
+  assert.deepEqual((await get("lessons/lB")).teacherIds, ["tA", "tB"]);
+  assert.equal((await call("tA", "GET", "/students/sB")).status, 200);
+  assert.equal((await call("tA", "PATCH", "/lessons/lB", { note: "covering" })).status, 200);
+  assert.deepEqual(await recipients("schedule"), ["tA"]);
+
+  // Sending the same list again does not notify again.
+  assert.equal((await call("owner", "POST", "/students/sB/cover", { cover: [{ uid: "tA", until: until }] })).status, 200);
+  assert.deepEqual(await recipients("schedule"), ["tA"]);
+
+  // Clearing the list removes access straight away.
+  assert.equal((await call("owner", "POST", "/students/sB/cover", { cover: [] })).status, 200);
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tB"]);
+  assert.equal((await call("tA", "GET", "/students/sB")).status, 404);
+});
+
+test("cover: owner only, and bad entries are refused without changing anything", async () => {
+  const soon = new Date(Date.now() + 86400000).toISOString();
+  assert.equal((await call("tB", "POST", "/students/sB/cover", { cover: [{ uid: "tA", until: soon }] })).status, 403);
+  const bad = [
+    [{ uid: "tA", until: new Date(Date.now() - 60000).toISOString() }], // ended
+    [{ uid: "tA", until: new Date(Date.now() + 91 * 86400000).toISOString() }], // too long
+    [{ uid: "tA", until: "not a date" }],
+    [{ uid: "tB", until: soon }], // already their teacher
+    [{ uid: "nobody", until: soon }],
+    [{ uid: "tX", until: soon }], // other org
+    [{ uid: "u1", until: soon }], // a student account
+    [{ until: soon }]
+  ];
+  for (const cover of bad) {
+    assert.equal((await call("owner", "POST", "/students/sB/cover", { cover: cover })).status, 400, JSON.stringify(cover));
+  }
+  assert.equal((await call("owner", "POST", "/students/sB/cover", {})).status, 400);
+  assert.deepEqual((await get("students/sB")).cover, []);
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tB"]);
+});
