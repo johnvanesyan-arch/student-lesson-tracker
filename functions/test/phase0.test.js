@@ -292,7 +292,7 @@ test("new staff account and group post get the org", async () => {
   assert.equal(t.status, 201, JSON.stringify(t.body));
   const staff = (await db.doc("users/" + t.body.uid).get()).data();
   assert.equal(staff.orgId, "org1");
-  assert.equal(staff.role, "tutor"); // unchanged in Phase 0; becomes "teacher" in Phase 2 (section 8.4)
+  assert.equal(staff.role, "teacher"); // "tutor" in Phase 0; new staff are teachers since Phase 2 (section 8.4)
 
   await db.doc("groups/g1").set({ name: "G", members: [], teachers: [], orgId: "org1", slots: [] });
   const p = await call(token, "POST", "/groups/g1/posts", { title: "Sheet", url: "https://example.com/a" });

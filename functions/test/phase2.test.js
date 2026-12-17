@@ -1,0 +1,320 @@
+// Phase 2 of multi-teacher scoping: server permissions (PLAN 8.2, 4.4), restamping,
+// targeted notifications (9), clash checks per teacher, cover expiry (11), staff accounts (8.4).
+// Same emulators as phase0.test.js; run with `npm test` from the functions folder.
+
+const PROJECT = "demo-phase0";
+process.env.GCLOUD_PROJECT = PROJECT;
+process.env.GOOGLE_CLOUD_PROJECT = PROJECT;
+process.env.FIRESTORE_EMULATOR_HOST = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
+process.env.FIREBASE_AUTH_EMULATOR_HOST = process.env.FIREBASE_AUTH_EMULATOR_HOST || "127.0.0.1:9099";
+process.env.FIREBASE_CONFIG = JSON.stringify({ projectId: PROJECT });
+
+const { test, before, after, beforeEach } = require("node:test");
+const assert = require("node:assert/strict");
+const http = require("node:http");
+
+const fns = require("../index.js");
+const { getFirestore, Timestamp } = require("firebase-admin/firestore");
+const { getAuth } = require("firebase-admin/auth");
+
+const db = getFirestore();
+const auth = getAuth();
+let server;
+let base;
+const tokens = {};
+
+async function clearAll() {
+  await fetch("http://" + process.env.FIRESTORE_EMULATOR_HOST + "/emulator/v1/projects/" + PROJECT + "/databases/(default)/documents", { method: "DELETE" });
+  await fetch("http://" + process.env.FIREBASE_AUTH_EMULATOR_HOST + "/emulator/v1/projects/" + PROJECT + "/accounts", { method: "DELETE" });
+}
+
+async function signIn(email) {
+  const r = await fetch("http://" + process.env.FIREBASE_AUTH_EMULATOR_HOST +
+    "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=fake", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: email, password: "password123", returnSecureToken: true })
+  });
+  const j = await r.json();
+  if (!j.idToken) throw new Error("sign-in failed: " + JSON.stringify(j));
+  return j.idToken;
+}
+
+async function makeUser(uid, role, orgId) {
+  await auth.createUser({ uid: uid, email: uid + "@x.test", password: "password123" });
+  await db.doc("users/" + uid).set({ name: uid, email: uid + "@x.test", role: role, orgId: orgId });
+  tokens[uid] = await signIn(uid + "@x.test");
+}
+
+async function call(uid, method, path, body) {
+  const r = await fetch(base + path, {
+    method: method,
+    headers: Object.assign({ "Content-Type": "application/json" }, uid ? { Authorization: "Bearer " + tokens[uid] } : {}),
+    body: body ? JSON.stringify(body) : undefined
+  });
+  return { status: r.status, body: await r.json().catch(() => ({})) };
+}
+
+const get = async (path) => (await db.doc(path).get()).data();
+const at = (hoursFromNow) => Timestamp.fromDate(new Date(Date.now() + hoursFromNow * 3600000));
+const recipients = async (type) => (await db.collection("notifications").where("type", "==", type).get())
+  .docs.map((d) => d.data().user).sort();
+
+// Org org1: owner, teachers tA and tB. Org org2: teacher tX. Student account u1 (student sA).
+//   sA: own teacher tA, member of group g (taught by tB)  -> teacherIds [tA, tB]
+//   sB: own teacher tB                                     -> teacherIds [tB]
+//   sO: no teacher (owner's own student)                   -> teacherIds []
+async function seed() {
+  await makeUser("owner", "tutor", "org1");
+  await makeUser("tA", "teacher", "org1");
+  await makeUser("tB", "teacher", "org1");
+  await makeUser("tX", "teacher", "org2");
+  await makeUser("u1", "student", "org1");
+  const st = (id, user, teachers, teacherIds) => db.doc("students/" + id).set({
+    name: id, user: user, orgId: "org1", teachers: teachers, cover: [], teacherIds: teacherIds,
+    remaining: 5, bought: 10, unpaid: true, slots: [], perWeek: 0, paused: false, archived: false, threshold: 0
+  });
+  await st("sA", "u1", ["tA"], ["tA", "tB"]);
+  await st("sB", "", ["tB"], ["tB"]);
+  await st("sO", "", [], []);
+  await db.doc("groups/g").set({ name: "G", orgId: "org1", members: ["sA"], teachers: ["tB"], slots: [{ day: 3, time: "17:00", duration: 60 }] });
+  const ls = (id, student, user, teacherIds, hours, extra) => db.doc("lessons/" + id).set(Object.assign({
+    student: student, user: user, orgId: "org1", teacherIds: teacherIds, status: "scheduled",
+    start: at(hours), duration: 60, source: "manual", note: "", requestStatus: ""
+  }, extra || {}));
+  await ls("lA_group", "sA", "u1", ["tA", "tB"], 24, { source: "group", group: "g", groupName: "G" });
+  await ls("lA_own", "sA", "u1", ["tA", "tB"], 48);
+  const same = at(30); // lB and lO start at exactly the same moment
+  await ls("lB", "sB", "", ["tB"], 30, { start: same });
+  await ls("lO", "sO", "", [], 30, { start: same });
+}
+
+before(async () => {
+  server = http.createServer(fns.api);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  base = "http://127.0.0.1:" + server.address().port + "/api";
+});
+after(async () => { await new Promise((r) => server.close(r)); });
+beforeEach(async () => { await clearAll(); await seed(); });
+
+/* ---------- seeing ---------- */
+
+test("a teacher sees their students and gets 404 for anyone else's, including another org's teacher", async () => {
+  assert.equal((await call("tA", "GET", "/students/sA")).status, 200);
+  assert.equal((await call("tA", "GET", "/students/sB")).status, 404);
+  assert.equal((await call("tA", "GET", "/students/sO")).status, 404);
+  assert.equal((await call("tX", "GET", "/students/sA")).status, 404);
+  assert.equal((await call("owner", "GET", "/students/sB")).status, 200);
+});
+
+test("/me reports role and org", async () => {
+  const r = await call("tA", "GET", "/me");
+  assert.equal(r.body.role, "teacher");
+  assert.equal(r.body.orgId, "org1");
+});
+
+test("groups list: teacher gets their students' groups, without money; classmates they can't see by name only", async () => {
+  await db.doc("groups/g").update({ members: ["sA", "sB"] });
+  const a = await call("tA", "GET", "/groups");
+  assert.equal(a.status, 200);
+  assert.equal(a.body.groups.length, 1);
+  const g = a.body.groups[0];
+  assert.equal(g.teaching, false);
+  const sA = g.memberDetails.find((m) => m.id === "sA");
+  const sB = g.memberDetails.find((m) => m.id === "sB");
+  assert.equal(sA.unpaid, undefined);
+  assert.equal(sA.remaining, 5);
+  assert.deepEqual(sB, { id: "sB", name: "sB", limited: true });
+  const own = await call("owner", "GET", "/groups");
+  assert.equal(own.body.groups[0].memberDetails.find((m) => m.id === "sA").unpaid, true);
+  await db.doc("groups/g").update({ members: ["sB"] });
+  assert.equal((await call("tA", "GET", "/groups")).body.groups.length, 0);
+});
+
+/* ---------- acting: per lesson (D9) ---------- */
+
+test("teacher marks their own individual lesson done; the package and history follow", async () => {
+  const r = await call("tA", "POST", "/students/sA/lesson-done", { lessonId: "lA_own" });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal((await get("lessons/lA_own")).status, "done");
+  assert.equal((await get("students/sA")).remaining, 4);
+  const h = (await db.collection("history").where("student", "==", "sA").get()).docs.map((d) => d.data());
+  assert.equal(h.length, 1);
+  assert.deepEqual(h[0].teacherIds, ["tA", "tB"]);
+});
+
+test("individual teacher cannot mark the group teacher's lesson, and vice versa", async () => {
+  assert.equal((await call("tA", "POST", "/students/sA/lesson-done", { lessonId: "lA_group" })).status, 403);
+  assert.equal((await call("tB", "POST", "/students/sA/lesson-done", { lessonId: "lA_own" })).status, 403);
+  assert.equal((await get("lessons/lA_group")).status, "scheduled");
+  assert.equal((await get("lessons/lA_own")).status, "scheduled");
+});
+
+test("lesson-done with no lesson picked: a teacher gets their next lesson, not the group lesson before it", async () => {
+  const r = await call("tA", "POST", "/students/sA/lesson-done", {});
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal((await get("lessons/lA_group")).status, "scheduled");
+  assert.equal((await get("lessons/lA_own")).status, "done");
+  // tB teaches sA only in the group: the group lesson is theirs
+  await call("tB", "POST", "/students/sA/lesson-done", {});
+  assert.equal((await get("lessons/lA_group")).status, "done");
+});
+
+test("lesson edits: own lesson yes; package flag owner-only; other lessons refused", async () => {
+  assert.equal((await call("tA", "PATCH", "/lessons/lA_own", { note: "good" })).status, 200);
+  assert.equal((await get("lessons/lA_own")).note, "good");
+  assert.equal((await call("tA", "PATCH", "/lessons/lA_own", { alreadyCounted: true })).status, 403);
+  assert.equal((await call("tA", "PATCH", "/lessons/lA_group", { note: "x" })).status, 403);
+  assert.equal((await call("tA", "PATCH", "/lessons/lB", { note: "x" })).status, 404);
+  assert.equal((await call("tA", "POST", "/lessons/lB/undo-done", {})).status, 404);
+});
+
+test("adding lessons: own student yes, others no", async () => {
+  const start = new Date(Date.now() + 72 * 3600000).toISOString();
+  const ok = await call("tA", "POST", "/lessons", { studentId: "sA", start: start, duration: 60 });
+  assert.equal(ok.status, 201, JSON.stringify(ok.body));
+  assert.deepEqual((await get("lessons/" + ok.body.lesson.id)).teacherIds, ["tA", "tB"]);
+  assert.equal((await call("tA", "POST", "/lessons", { studentId: "sB", start: start })).status, 404);
+  assert.equal((await call("tB", "POST", "/lessons", { studentId: "sA", start: start })).status, 403); // group teacher only
+});
+
+test("group lessons: only the group's teachers act on them", async () => {
+  const start = (await get("lessons/lA_group")).start.toDate().toISOString();
+  assert.equal((await call("tA", "PATCH", "/group-lessons", { groupId: "g", start: start, note: "x" })).status, 404);
+  assert.equal((await call("tB", "PATCH", "/group-lessons", { groupId: "g", start: start, note: "hi" })).status, 200);
+  assert.equal((await get("lessons/lA_group")).note, "hi");
+  assert.equal((await call("tA", "GET", "/groups/g/posts")).status, 404);
+  assert.equal((await call("tB", "GET", "/groups/g/posts")).status, 200);
+});
+
+test("mark the whole day: a teacher marks only the lessons they teach", async () => {
+  await db.doc("lessons/lA_own").update({ start: at(-1) });
+  await db.doc("lessons/lA_group").update({ start: at(-1.5) });
+  await db.doc("lessons/lB").update({ start: at(-2) });
+  const today = new Date(Date.now() - 3600000).toISOString().slice(0, 10);
+  const r = await call("tA", "POST", "/day/done", { date: today });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal((await get("lessons/lA_own")).status, "done");
+  assert.equal((await get("lessons/lA_group")).status, "scheduled");
+  assert.equal((await get("lessons/lB")).status, "scheduled");
+});
+
+test("owner-only endpoints refuse teachers; teacher endpoints refuse students", async () => {
+  for (const [m, p, b] of [["GET", "/payments"], ["GET", "/export"], ["GET", "/referrals"], ["GET", "/tutors"],
+    ["POST", "/students", { name: "x", bought: 1, remaining: 1 }], ["DELETE", "/lessons/lA_own"],
+    ["POST", "/students/sA/package", { size: 5 }], ["POST", "/schedule/skip-date", { date: "2027-01-01" }],
+    ["POST", "/settings/timezone", { timezone: "UTC" }], ["POST", "/scheduler/run"], ["POST", "/groups", { name: "x" }]]) {
+    assert.equal((await call("tA", m, p, b)).status, 403, m + " " + p);
+  }
+  assert.equal((await call("u1", "GET", "/students/sA")).status, 403);
+  assert.equal((await call("u1", "GET", "/groups")).status, 403);
+  assert.equal((await call("owner", "GET", "/payments")).status, 200);
+});
+
+/* ---------- assigning and restamping ---------- */
+
+test("owner assigns teachers: student, lessons and history are restamped", async () => {
+  await db.doc("history/h1").set({ student: "sB", user: "", orgId: "org1", teacherIds: ["tB"], type: "lesson" });
+  const r = await call("owner", "PATCH", "/students/sB", { teachers: ["tA", "nobody", "u1", "tX"] });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const s = await get("students/sB");
+  assert.deepEqual(s.teachers, ["tA"]); // unknown, student and other-org uids dropped
+  assert.deepEqual(s.teacherIds, ["tA"]);
+  assert.deepEqual((await get("lessons/lB")).teacherIds, ["tA"]);
+  assert.deepEqual((await get("history/h1")).teacherIds, ["tA"]);
+  assert.equal((await call("tA", "GET", "/students/sB")).status, 200);
+  assert.equal((await call("tB", "GET", "/students/sB")).status, 404);
+});
+
+test("group membership and group teachers flow into members' access", async () => {
+  const add = await call("owner", "POST", "/groups/g/members", { studentId: "sB" });
+  assert.equal(add.status, 200, JSON.stringify(add.body));
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tB"]);
+  const patch = await call("owner", "PATCH", "/groups/g", { teachers: ["tA"] });
+  assert.equal(patch.status, 200, JSON.stringify(patch.body));
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tA", "tB"]);
+  assert.deepEqual((await get("students/sA")).teacherIds, ["tA"]);
+  assert.deepEqual((await get("lessons/lB")).teacherIds, ["tA", "tB"]);
+  assert.equal((await call("owner", "DELETE", "/groups/g/members/sB")).status, 200);
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tB"]);
+});
+
+test("new student created with a teacher is stamped from the start", async () => {
+  const r = await call("owner", "POST", "/students", { name: "New", bought: 2, remaining: 2, perWeek: 0, threshold: 0, teachers: ["tA"] });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const s = await get("students/" + r.body.student.id);
+  assert.deepEqual(s.teachers, ["tA"]);
+  assert.deepEqual(s.teacherIds, ["tA"]);
+  const h = (await db.collection("history").where("student", "==", r.body.student.id).get()).docs[0].data();
+  assert.deepEqual(h.teacherIds, ["tA"]);
+});
+
+/* ---------- staff accounts ---------- */
+
+test("new staff are teachers; removing one takes them off students and groups", async () => {
+  const add = await call("owner", "POST", "/tutors", { name: "Neu", email: "neu@x.test", password: "password123" });
+  assert.equal(add.status, 201);
+  assert.equal((await get("users/" + add.body.uid)).role, "teacher");
+  const list = await call("owner", "GET", "/tutors");
+  assert.ok(list.body.tutors.some((t) => t.uid === "tA" && t.role === "teacher"));
+  assert.ok(!list.body.tutors.some((t) => t.uid === "tX")); // other org
+
+  const del = await call("owner", "DELETE", "/tutors/tB");
+  assert.equal(del.status, 200, JSON.stringify(del.body));
+  assert.deepEqual((await get("students/sB")).teachers, []);
+  assert.deepEqual((await get("students/sB")).teacherIds, []);
+  assert.deepEqual((await get("groups/g")).teachers, []);
+  assert.deepEqual((await get("students/sA")).teacherIds, ["tA"]);
+  assert.deepEqual((await get("lessons/lB")).teacherIds, []);
+});
+
+/* ---------- notifications ---------- */
+
+test("a reschedule request reaches the owner and the student's teachers, not other teachers", async () => {
+  await db.doc("students/sB").update({ user: "u1" });
+  await db.doc("lessons/lB").update({ user: "u1" });
+  const r = await call("u1", "POST", "/lessons/lB/request", { type: "cancel" });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(await recipients("request"), ["owner", "tB"]);
+});
+
+test("upcoming-lessons summary: owner gets all, each teacher only what they teach", async () => {
+  await db.doc("lessons/lA_group").update({ start: at(1) });
+  await db.doc("lessons/lA_own").update({ start: at(1.5) });
+  await db.doc("lessons/lB").update({ start: at(1.2) });
+  await db.doc("lessons/lO").update({ start: at(5) });
+  await call("owner", "POST", "/scheduler/run");
+  const got = (await db.collection("notifications").where("type", "==", "summary").get()).docs.map((d) => d.data());
+  const of = (u) => got.find((n) => n.user === u);
+  assert.equal(of("owner").title, "4 lessons coming up");
+  assert.equal(of("tA").title, "1 lesson coming up"); // lA_own; not the group lesson
+  assert.equal(of("tB").title, "2 lessons coming up"); // group lesson + lB
+  assert.equal(of("tX"), undefined);
+});
+
+/* ---------- clashes ---------- */
+
+test("clash warning only between lessons that share a teacher; the owner's own students still clash", async () => {
+  const when = (await get("lessons/lB")).start.toDate().toISOString(); // lB (tB) and lO (owner) at the same time
+  const r1 = await call("owner", "POST", "/lessons", { studentId: "sA", start: when, duration: 60 });
+  assert.equal(r1.status, 201, "sA (tA) does not clash with lB (tB) or lO (owner): " + JSON.stringify(r1.body));
+  await db.doc("students/sC").set({ name: "sC", user: "", orgId: "org1", teachers: [], cover: [], teacherIds: [], remaining: 3, slots: [], perWeek: 0 });
+  const r2 = await call("owner", "POST", "/lessons", { studentId: "sC", start: when, duration: 60 });
+  assert.equal(r2.status, 409, "sC (owner) clashes with lO (owner)");
+  assert.match(r2.body.error, /sO/);
+});
+
+/* ---------- cover ---------- */
+
+test("active cover lets the substitute act; expired cover is removed by the scheduler and access restamped", async () => {
+  await db.doc("students/sB").update({ cover: [{ uid: "tA", until: at(2) }], teacherIds: ["tA", "tB"] });
+  await db.doc("lessons/lB").update({ teacherIds: ["tA", "tB"] });
+  assert.equal((await call("tA", "PATCH", "/lessons/lB", { note: "covering" })).status, 200);
+  await db.doc("students/sB").update({ cover: [{ uid: "tA", until: at(-0.1) }] });
+  assert.equal((await call("tA", "PATCH", "/lessons/lB", { note: "late" })).status, 403); // visible but no longer theirs
+  await call("owner", "POST", "/scheduler/run");
+  const s = await get("students/sB");
+  assert.deepEqual(s.cover, []);
+  assert.deepEqual(s.teacherIds, ["tB"]);
+  assert.deepEqual((await get("lessons/lB")).teacherIds, ["tB"]);
+  assert.equal((await call("tA", "GET", "/students/sB")).status, 404);
+});

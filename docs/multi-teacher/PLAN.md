@@ -445,6 +445,26 @@ yet, and change it only from Settings.
 `runScheduler()` (`index.js:784`) already runs every 5 minutes. Add one step at the start: expire cover
 entries whose `until` has passed and restamp those students (section 11).
 
+### 8.6 Phase 2 server: as built (17 Dec 2026)
+
+Built as planned in 8.1–8.5, with these additions found while building:
+
+1. **Clash checks per teacher.** The old checks treated the whole school as one person, so with several
+   teachers they would warn on every parallel lesson. Two lessons now clash only when they share a teacher;
+   a student or group with nobody assigned counts as the owner's, so with no teachers assigned the
+   behaviour is exactly as before.
+2. **Upcoming-lessons heads-up for teachers.** The owner still gets the full list; each teacher gets only
+   the lessons they act on (group lesson → group teachers; individual → own teachers and active cover).
+3. **`GET /groups` for a teacher** lists groups they teach or that contain a student they can see.
+   Classmates they cannot see appear by name only (`limited: true`); nobody but the owner gets `unpaid`.
+4. **`DELETE /tutors/:uid`** accepts teachers and removes the uid from every student's `teachers`/`cover`
+   and every group's `teachers`, then restamps.
+5. **Not changed:** the group call link stays owner-only (8.2). Possible follow-up if group teachers need it.
+
+Tested on the emulators: `functions/test/phase2.test.js` (19 tests; 32 with Phase 0). A mutation check
+(each rule broken in turn: visibility, per-lesson action, notification targeting, clash scoping, cover
+expiry) made at least one test fail every time.
+
 ---
 
 ## 9. Notifications
