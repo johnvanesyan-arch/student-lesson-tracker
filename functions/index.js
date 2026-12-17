@@ -1,10 +1,19 @@
+const { setGlobalOptions } = require("firebase-functions/v2");
 const { onRequest } = require("firebase-functions/v2/https");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { initializeApp } = require("firebase-admin/app");
-const { getFirestore, Timestamp } = require("firebase-admin/firestore");
+const { getFirestore, Timestamp, FieldValue } = require("firebase-admin/firestore");
 const { getAuth } = require("firebase-admin/auth");
 const express = require("express");
 const webpush = require("web-push");
+const { accessFields, orgField, newStudentFields, computeTeacherIds, activeCover, sameList } = require("./lib/access");
+
+// The functions run in the same region as the Firestore database (me-central1, Doha).
+// Every request makes several database calls one after another, and each call that
+// crosses continents adds a round trip. firebase.json's Hosting rewrite names the
+// same region.
+const FUNCTIONS_REGION = "me-central1";
+setGlobalOptions({ region: FUNCTIONS_REGION });
 
 const adminApp = initializeApp();
 // This project's Firestore database has the ID "default" (not "(default)").
@@ -233,14 +242,35 @@ async function notifyUser(userId, opts) {
   return { id: ref.id, sent: sent };
 }
 
-async function notifyTutors(opts) {
-  const tutors = await db.collection("users").where("role", "==", "tutor").get();
+// The owners of the school ("tutor" accounts). Until the backfill gives accounts an org,
+// every tutor counts; after it, only those of the same org.
+async function ownerIds(orgId) {
+  const snap = await db.collection("users").where("role", "==", "tutor").get();
+  return snap.docs
+    .filter((d) => !orgId || !d.data().orgId || d.data().orgId === orgId)
+    .map((d) => d.id);
+}
+
+async function notifyAll(ids, opts) {
   let count = 0;
-  for (const t of tutors.docs) {
-    const r = await notifyUser(t.id, opts);
+  for (const id of Array.from(new Set(ids))) {
+    const r = await notifyUser(id, opts);
     if (r) count += 1;
   }
   return count;
+}
+
+// Owners only: money, referrals, the school as a whole.
+async function notifyOwners(opts, orgId) {
+  return notifyAll(await ownerIds(orgId), opts);
+}
+
+// About one student: the owners and the student's teachers (own, cover, group).
+// docs/multi-teacher/PLAN.md, section 9.
+async function notifyStaff(student, opts) {
+  const ids = await ownerIds(student && student.orgId);
+  const teachers = student && Array.isArray(student.teacherIds) ? student.teacherIds : [];
+  return notifyAll(ids.concat(teachers), opts);
 }
 
 /* ---------- data helpers ---------- */
@@ -250,20 +280,140 @@ async function getStudent(id) {
   return snap.exists ? Object.assign({ id: snap.id }, snap.data()) : null;
 }
 
+/* ---------- private student fields ---------- */
+// The tutor's notes about a student and the student's phone number are kept in
+// studentPrivate/{studentId}, which only tutors can read. The student record itself
+// can be read by the student it belongs to, so nothing private may be stored there.
+const PRIVATE_FIELDS = ["note", "phone"];
+
+function privateRef(studentId) {
+  return db.collection("studentPrivate").doc(studentId);
+}
+
+// Splits a student's fields into the ones on the student record and the private ones.
+function splitPrivate(value) {
+  const pub = Object.assign({}, value);
+  const priv = {};
+  PRIVATE_FIELDS.forEach((k) => {
+    if (k in pub) {
+      priv[k] = pub[k];
+      delete pub[k];
+    }
+  });
+  return { pub: pub, priv: priv };
+}
+
+// The student with their private fields added. A record not yet moved by
+// movePrivateFields still has them on the student record, so those are used then.
+async function withPrivate(student) {
+  if (!student) return student;
+  const snap = await privateRef(student.id).get();
+  const priv = snap.exists ? snap.data() : {};
+  const out = Object.assign({}, student);
+  PRIVATE_FIELDS.forEach((k) => {
+    out[k] = priv[k] !== undefined ? priv[k] : (student[k] || "");
+  });
+  return out;
+}
+
+// What the tutor's screen gets back after a change: the stored student with the
+// private fields. A teacher gets them blank, as the database rules give them nothing
+// from studentPrivate (the owner's notes and the phone number).
+async function studentResponse(studentId, viewer) {
+  const snap = await db.collection("students").doc(studentId).get();
+  if (!snap.exists) return null;
+  if (viewer && !isOwner(viewer)) {
+    const o = serialize(snap);
+    PRIVATE_FIELDS.forEach((k) => { o[k] = ""; });
+    return o;
+  }
+  return withPrivate(serialize(snap));
+}
+
+// Moves private fields that are still on student records (written before this
+// change) to studentPrivate. Runs with the scheduler; does nothing once all are moved.
+async function movePrivateFields(students) {
+  const ops = [];
+  for (const s of students) {
+    if (!PRIVATE_FIELDS.some((k) => s[k] !== undefined)) continue;
+    const priv = {};
+    const clear = { updatedAt: TS.now() };
+    PRIVATE_FIELDS.forEach((k) => {
+      if (s[k] !== undefined) priv[k] = s[k];
+      clear[k] = FieldValue.delete();
+      delete s[k];
+    });
+    // Copy and removal go in the same batch, so a record is never left without its notes.
+    ops.push((batch) => {
+      batch.set(privateRef(s.id), priv, { merge: true });
+      batch.update(db.collection("students").doc(s.id), clear);
+    });
+  }
+  // Each op writes twice, so 200 ops stay well under the 500-write batch limit.
+  for (let i = 0; i < ops.length; i += 200) {
+    const batch = db.batch();
+    ops.slice(i, i + 200).forEach((op) => op(batch));
+    await batch.commit();
+  }
+  return ops.length;
+}
+
 async function getLesson(id) {
   const snap = await db.collection("lessons").doc(id).get();
   return snap.exists ? Object.assign({ id: snap.id }, snap.data()) : null;
 }
 
-async function addHistory(student, type, delta, after, note) {
-  await db.collection("history").add({
-    student: student.id,
-    user: student.user || "",
+function historyData(studentId, student, type, delta, after, note) {
+  return Object.assign({
+    student: studentId,
+    user: (student && student.user) || "",
     type: type,
     delta: delta,
     after: after,
     note: note || "",
     createdAt: TS.now()
+  }, accessFields(student || {}));
+}
+
+async function addHistory(student, type, delta, after, note) {
+  await db.collection("history").add(historyData(student.id, student, type, delta, after, note));
+}
+
+// A request that cannot go ahead because of what is stored right now, for example a
+// lesson that another tap has already marked done. The API answers with its status
+// and message instead of a server error.
+class Refused extends Error {
+  constructor(message, status, code) {
+    super(message);
+    this.status = status || 409;
+    this.code = code || "";
+  }
+}
+
+/* ---------- lesson counts ---------- */
+// Every change to a student's "remaining" count reads the current value and writes
+// the new one inside one transaction, together with its history line. Two changes at
+// the same moment (a double tap, two tutors, a package added while a day is marked
+// done) are then applied one after the other instead of one overwriting the other.
+
+// Adds (or with a negative delta takes away) lessons. `delta` may also be a function
+// that gets the stored count and returns the new one (for "set the count to N").
+// `extra` may return more fields to write on the student, given the stored student
+// and the new count. Returns the student as written, or null when nothing changed.
+async function changeCount(studentId, delta, type, note, extra) {
+  const ref = db.collection("students").doc(studentId);
+  const historyRef = db.collection("history").doc();
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw new Refused("Student not found.", 404);
+    const s = snap.data();
+    const before = Number(s.remaining || 0);
+    const remaining = Math.max(0, typeof delta === "function" ? delta(before) : before + delta);
+    if (remaining === before && !extra) return null;
+    const fields = Object.assign({ remaining: remaining, updatedAt: TS.now() }, extra ? extra(s, remaining) : {});
+    tx.update(ref, fields);
+    tx.set(historyRef, historyData(studentId, s, type, remaining - before, remaining, note));
+    return Object.assign({ id: studentId }, s, fields);
   });
 }
 
@@ -315,7 +465,7 @@ async function clearSkips(studentId) {
 
 /* ---------- payments ---------- */
 async function addPayment(student, size, amount, paid, note) {
-  await db.collection("payments").add({
+  await db.collection("payments").add(Object.assign({
     student: student.id,
     user: student.user || "",
     size: size,
@@ -324,7 +474,7 @@ async function addPayment(student, size, amount, paid, note) {
     paidAt: paid ? TS.now() : null,
     note: cleanText(note, 200),
     createdAt: TS.now()
-  });
+  }, orgField(student)));
 }
 
 // The student record carries a summary of whether anything is still unpaid,
@@ -384,7 +534,7 @@ async function generateForStudent(student, timeZone) {
     if (made >= allowed) break;
     if (have.has(c.dt.getTime())) continue;
     have.add(c.dt.getTime()); // the same day and time is never created twice
-    batch.set(db.collection("lessons").doc(), {
+    batch.set(db.collection("lessons").doc(), Object.assign({
       student: student.id,
       user: student.user || "",
       source: "weekly",
@@ -398,7 +548,7 @@ async function generateForStudent(student, timeZone) {
       requestStatus: "",
       createdAt: TS.now(),
       updatedAt: TS.now()
-    });
+    }, accessFields(student)));
     made += 1;
   }
   if (made) await batch.commit();
@@ -426,6 +576,52 @@ async function dropFutureLessons(studentId) {
   return count;
 }
 
+/* ---------- archiving ---------- */
+// An archived student has stopped, so their upcoming lessons come off the calendar.
+// They are cancelled, not deleted, and marked, so restoring the student brings back
+// the ones that are still in the future. Lessons that already happened are left for
+// the tutor to mark. An open request on a cancelled lesson is closed with it.
+async function cancelForArchive(studentId) {
+  const snap = await db.collection("lessons")
+    .where("student", "==", studentId).where("status", "==", "scheduled").get();
+  const now = Date.now();
+  const ops = [];
+  snap.docs.forEach((d) => {
+    const data = d.data();
+    const when = toDate(data.start);
+    if (!when || when.getTime() <= now) return;
+    const change = { status: "cancelled", cancelledByArchive: true, updatedAt: TS.now() };
+    if (data.requestStatus === "pending") {
+      Object.assign(change, { requestType: "", requestStart: null, requestNote: "", requestStatus: "" });
+    }
+    ops.push((batch) => batch.update(d.ref, change));
+  });
+  await commitChunks(ops);
+  return ops.length;
+}
+
+// Puts back the lessons that archiving cancelled, if they are still in the future.
+async function restoreAfterArchive(studentId) {
+  const snap = await db.collection("lessons")
+    .where("student", "==", studentId).where("cancelledByArchive", "==", true).get();
+  const now = Date.now();
+  const ops = [];
+  let restored = 0;
+  snap.docs.forEach((d) => {
+    const data = d.data();
+    const when = toDate(data.start);
+    const future = !!when && when.getTime() > now && data.status === "cancelled";
+    const change = { cancelledByArchive: FieldValue.delete(), updatedAt: TS.now() };
+    if (future) {
+      change.status = "scheduled";
+      restored += 1;
+    }
+    ops.push((batch) => batch.update(d.ref, change));
+  });
+  await commitChunks(ops);
+  return restored;
+}
+
 /* ---------- groups ---------- */
 
 function cleanUrl(value) {
@@ -446,6 +642,9 @@ function serializeGroup(snap) {
   ["createdAt", "updatedAt"].forEach((k) => {
     if (o[k] !== undefined) o[k] = iso(o[k]);
   });
+  if (Array.isArray(o.cover)) {
+    o.cover = o.cover.filter((c) => c && c.uid).map((c) => Object.assign({ uid: c.uid, until: iso(c.until) }, c.for ? { for: c.for } : {}));
+  }
   return o;
 }
 
@@ -651,6 +850,7 @@ async function generateForGroup(group, map, timeZone, onlyStudentId) {
         createdAt: TS.now(),
         updatedAt: TS.now()
       };
+      Object.assign(data, accessFields(student));
       ops.push((batch) => batch.set(db.collection("lessons").doc(), data));
       made += 1;
     }
@@ -674,18 +874,10 @@ async function generateForStudentGroups(student, timeZone) {
 
 /* ---------- scheduler ---------- */
 
-async function sendReminders(timeZone, map) {
+// `docs` are the scheduled lessons of the next 25 hours, already read by runReminders.
+async function sendReminders(timeZone, map, docs) {
   const now = new Date();
-  const soon = new Date(now.getTime() + 25 * 3600000);
-  const snap = await db.collection("lessons")
-    .where("status", "==", "scheduled")
-    .where("start", ">=", TS.fromDate(now))
-    .where("start", "<=", TS.fromDate(soon))
-    .orderBy("start")
-    .limit(300)
-    .get();
-
-  for (const doc of snap.docs) {
+  for (const doc of docs) {
     const lesson = doc.data();
     const start = toDate(lesson.start);
     if (!start) continue;
@@ -725,7 +917,7 @@ async function packageAlerts(students) {
       body: remaining <= 0 ? "Talk to your tutor about a new package." : lessonsLeft(remaining) + " left in your package.",
       dedupeKey: "pkg:" + key
     });
-    await notifyTutors({
+    await notifyStaff(s, {
       type: "package",
       title: s.name + " needs a new package",
       body: remaining <= 0 ? "No lessons left." : lessonsLeft(remaining) + " left.",
@@ -761,46 +953,139 @@ async function tutorSummary(timeZone, map) {
       byKey[key].count += 1;
       continue;
     }
-    byKey[key] = { start: start, group: l.data.group || "", groupName: l.data.groupName || "", student: l.data.student, count: 1 };
+    byKey[key] = { id: l.id, start: start, group: l.data.group || "", groupName: l.data.groupName || "", student: l.data.student, count: 1 };
     entries.push(byKey[key]);
   }
-  const names = [];
+  const label = (e) => {
+    if (e.group) return whenText(e.start, timeZone) + " " + (e.groupName || "Group") + " (" + e.count + (e.count === 1 ? " student)" : " students)");
+    const student = map[e.student] || null;
+    return whenText(e.start, timeZone) + " " + (student ? student.name : "lesson");
+  };
+  const send = (uid, list) => notifyUser(uid, {
+    type: "summary",
+    title: list.length + (list.length === 1 ? " lesson coming up" : " lessons coming up"),
+    body: list.map(label).join(", "),
+    dedupeKey: "summary:" + list[0].id
+  });
+
+  // Owners get the whole school, as before. Each teacher gets the lessons they teach:
+  // a group lesson belongs to the group's teachers, an individual one to the student's
+  // own teachers and cover (PLAN section 9).
+  const owners = await ownerIds();
+  for (const uid of owners) await send(uid, entries);
+
+  const groupsById = {};
+  for (const id of new Set(entries.filter((e) => e.group).map((e) => e.group))) groupsById[id] = await getGroup(id);
+  const perTeacher = {};
   for (const e of entries) {
-    if (e.group) {
-      names.push(whenText(e.start, timeZone) + " " + (e.groupName || "Group") + " (" + e.count + (e.count === 1 ? " student)" : " students)"));
-    } else {
-      const student = map[e.student] || null;
-      names.push(whenText(e.start, timeZone) + " " + (student ? student.name : "lesson"));
+    const s = map[e.student];
+    const teachers = e.group
+      ? groupTeachers(groupsById[e.group])
+      : (s ? (s.teachers || []).concat(activeCover(s)) : []);
+    for (const uid of new Set(teachers)) {
+      if (owners.indexOf(uid) !== -1) continue;
+      (perTeacher[uid] = perTeacher[uid] || []).push(e);
     }
   }
-  await notifyTutors({
-    type: "summary",
-    title: entries.length + (entries.length === 1 ? " lesson coming up" : " lessons coming up"),
-    body: names.join(", "),
-    dedupeKey: "summary:" + lessons[0].id
-  });
+  for (const uid of Object.keys(perTeacher)) {
+    const list = perTeacher[uid];
+    if (list[0].start.getTime() - now.getTime() > 2 * 3600000) continue; // their next lesson is not close yet
+    await send(uid, list);
+  }
 }
 
-async function runScheduler() {
-  const timeZone = await appTimezone();
+// The students a list of lessons belongs to, read in one call instead of the whole
+// collection.
+async function studentsFor(lessonDocs) {
+  const ids = Array.from(new Set(lessonDocs.map((d) => d.data().student).filter(Boolean)));
+  const map = {};
+  if (!ids.length) return map;
+  const snaps = await db.getAll(...ids.map((id) => db.collection("students").doc(id)));
+  snaps.forEach((snap) => {
+    if (snap.exists) map[snap.id] = Object.assign({ id: snap.id }, snap.data());
+  });
+  return map;
+}
+
+// Reminders and the tutor's summary look at the next hours only, so they run every
+// five minutes and read just the lessons in that window and their students.
+async function runReminders(timeZone) {
+  const now = new Date();
+  const soon = new Date(now.getTime() + 25 * 3600000);
+  const upcoming = await db.collection("lessons")
+    .where("status", "==", "scheduled")
+    .where("start", ">=", TS.fromDate(now))
+    .where("start", "<=", TS.fromDate(soon))
+    .orderBy("start")
+    .limit(300)
+    .get();
+  const map = await studentsFor(upcoming.docs);
+  await sendReminders(timeZone, map, upcoming.docs);
+  await tutorSummary(timeZone, map);
+}
+
+// Filling in weekly lessons up to three weeks ahead, package alerts and moving old
+// private fields read every student and group. None of it is urgent: every change
+// the tutor makes fills in lessons straight away, so this runs once an hour.
+async function runHourly(timeZone) {
   const snap = await db.collection("students").get();
   const students = snap.docs.map((d) => Object.assign({ id: d.id }, d.data()));
   const map = {};
   students.forEach((s) => {
     map[s.id] = s;
   });
+  await movePrivateFields(students);
+  // Students archived before archiving cancelled their lessons still have some booked.
+  for (const s of students) {
+    if (s.archived) await cancelForArchive(s.id);
+  }
+
+  // Cover that has ended is taken off, and who may see the student is worked out again
+  // (PLAN section 11). Done first, so the lessons made below carry the right list.
+  for (const s of students) {
+    const cover = Array.isArray(s.cover) ? s.cover : [];
+    if (!cover.length) continue;
+    const active = cover.filter((c) => activeCover({ cover: [c] }).length > 0);
+    if (active.length === cover.length) continue;
+    // Restamp first (computeTeacherIds already leaves ended entries out), then remove the entries.
+    // If the restamp fails, the ended entries stay and the next run tries again.
+    s.teacherIds = await restampStudent(s.id);
+    await db.collection("students").doc(s.id).update({ cover: active });
+    s.cover = active;
+  }
 
   // Groups first, so a group time wins over an individual weekly time at the same moment.
+  // Ended group cover comes off first too, and the members are worked out again.
   const groupsSnap = await db.collection("groups").get();
   for (const doc of groupsSnap.docs) {
-    await generateForGroup(Object.assign({ id: doc.id }, doc.data()), map, timeZone);
+    const g = Object.assign({ id: doc.id }, doc.data());
+    const cover = Array.isArray(g.cover) ? g.cover : [];
+    if (cover.length) {
+      const active = cover.filter((c) => activeCover({ cover: [c] }).length > 0);
+      if (active.length !== cover.length) {
+        // Members first, then the group, for the same reason as above.
+        for (const id of new Set(Array.isArray(g.members) ? g.members : [])) {
+          const ids = await restampStudent(id);
+          if (ids && map[id]) map[id].teacherIds = ids;
+        }
+        await doc.ref.update({ cover: active });
+        g.cover = active;
+      }
+    }
+    await generateForGroup(g, map, timeZone);
   }
   for (const s of students) {
     await generateForStudent(s, timeZone);
   }
-  await sendReminders(timeZone, map);
   await packageAlerts(students);
-  await tutorSummary(timeZone, map);
+}
+
+// `full` runs everything (the tutor's "run now" button). The scheduled run does the
+// hourly part in its first run of each hour.
+async function runScheduler(full) {
+  const timeZone = await appTimezone();
+  if (full || new Date().getUTCMinutes() < 5) await runHourly(timeZone);
+  await runReminders(timeZone);
 }
 
 /* ---------- http api ---------- */
@@ -809,6 +1094,10 @@ const app = express();
 app.use(express.json({ limit: "1mb" }));
 
 const wrap = (fn) => (req, res) => fn(req, res).catch((e) => {
+  if (e instanceof Refused) {
+    if (!res.headersSent) res.status(e.status).json({ error: e.message });
+    return;
+  }
   console.error("api error", req.method, req.path, e.message);
   if (!res.headersSent) res.status(500).json({ error: "Something went wrong on the server." });
 });
@@ -838,7 +1127,8 @@ async function authUser(req) {
     uid: decoded.uid,
     email: decoded.email || "",
     name: profile.name || "",
-    role: profile.role || "student"
+    role: profile.role || "student",
+    orgId: profile.orgId || ""
   };
 }
 
@@ -873,6 +1163,140 @@ async function requireTutor(req, res) {
   return user;
 }
 
+/* ---------- teachers (docs/multi-teacher/PLAN.md, sections 4 and 8) ----------
+   "tutor" = owner of the school: everything, as before.
+   "teacher" = staff: SEES the students whose teacherIds list them, and ACTS on a lesson
+   only when they teach it: a group lesson belongs to the group's teachers, an individual
+   lesson to the student's own teachers and active cover. */
+
+function isOwner(user) {
+  return !!user && user.role === "tutor";
+}
+
+async function requireStaff(req, res) {
+  const user = await requireUser(req, res);
+  if (!user) return null;
+  if (user.role !== "tutor" && user.role !== "teacher") {
+    res.status(403).json({ error: "Only staff can do that." });
+    return null;
+  }
+  return user;
+}
+
+function listHas(list, uid) {
+  return Array.isArray(list) && list.indexOf(uid) !== -1;
+}
+
+function sameOrg(user, doc) {
+  return !!user.orgId && !!doc && doc.orgId === user.orgId;
+}
+
+function canSeeStudent(user, student) {
+  if (!student) return false;
+  if (isOwner(user)) return true;
+  return sameOrg(user, student) && listHas(student.teacherIds, user.uid);
+}
+
+function teachesGroup(user, group) {
+  if (!group) return false;
+  if (isOwner(user)) return true;
+  return sameOrg(user, group) && groupTeachers(group).indexOf(user.uid) !== -1;
+}
+
+// Who runs a group's lessons right now: its teachers plus anyone covering it (PLAN section 11).
+function groupTeachers(group) {
+  if (!group) return [];
+  return (Array.isArray(group.teachers) ? group.teachers : []).concat(activeCover(group));
+}
+
+function teachesStudent(user, student) {
+  if (!student) return false;
+  if (isOwner(user)) return true;
+  return sameOrg(user, student) &&
+    (listHas(student.teachers, user.uid) || activeCover(student).indexOf(user.uid) !== -1);
+}
+
+async function canActOnLesson(user, lesson, student, group) {
+  if (isOwner(user)) return true;
+  if (!lesson) return false;
+  if (lesson.group) return teachesGroup(user, group && group.id === lesson.group ? group : await getGroup(lesson.group));
+  const s = student && student.id === lesson.student ? student : await getStudent(lesson.student);
+  return teachesStudent(user, s);
+}
+
+// A student the caller may see, or a 404 (not 403), so ids cannot be probed.
+async function staffStudent(user, id, res) {
+  const student = await getStudent(id);
+  if (!student || !canSeeStudent(user, student)) {
+    res.status(404).json({ error: "Student not found." });
+    return null;
+  }
+  return student;
+}
+
+async function staffLesson(user, id, res) {
+  const lesson = await getLesson(id);
+  if (!lesson) {
+    res.status(404).json({ error: "Lesson not found." });
+    return null;
+  }
+  if (!(await canActOnLesson(user, lesson))) {
+    // A teacher who can see the lesson but does not teach it gets a reason; others a 404.
+    const student = await getStudent(lesson.student);
+    if (canSeeStudent(user, student)) res.status(403).json({ error: "This lesson is taught by another teacher." });
+    else res.status(404).json({ error: "Lesson not found." });
+    return null;
+  }
+  return lesson;
+}
+
+// Staff uids the owner may assign: tutors and teachers of the same org (tutors too, so
+// existing co-tutors can be given their students before they become teachers, D8).
+async function validStaffIds(list, orgId) {
+  const ids = Array.from(new Set((Array.isArray(list) ? list : []).map((v) => String(v)))).slice(0, 10);
+  const out = [];
+  for (const id of ids) {
+    if (!id || id.indexOf("/") !== -1) continue;
+    const snap = await db.collection("users").doc(id).get();
+    if (!snap.exists) continue;
+    const u = snap.data();
+    if (u.role !== "teacher" && u.role !== "tutor") continue;
+    if (orgId && u.orgId && u.orgId !== orgId) continue;
+    out.push(id);
+  }
+  return out;
+}
+
+// Works out who may see a student and copies it onto the student, their lessons and
+// their history. Call after any change to the student's teachers, cover or groups.
+async function restampStudent(studentId) {
+  const student = await getStudent(studentId);
+  if (!student) return null;
+  const groupsSnap = await db.collection("groups").where("members", "array-contains", studentId).get();
+  const groups = groupsSnap.docs.map((d) => Object.assign({ id: d.id }, d.data()));
+  const teacherIds = computeTeacherIds(student, groups);
+  const ops = [];
+  if (!sameList(student.teacherIds, teacherIds)) {
+    ops.push((batch) => batch.update(db.collection("students").doc(studentId), { teacherIds: teacherIds }));
+  }
+  if (student.orgId) {
+    for (const coll of ["lessons", "history"]) {
+      const snap = await db.collection(coll).where("student", "==", studentId).get();
+      snap.docs.forEach((d) => {
+        const x = d.data();
+        if (x.orgId === student.orgId && sameList(x.teacherIds, teacherIds)) return;
+        ops.push((batch) => batch.update(d.ref, { orgId: student.orgId, teacherIds: teacherIds }));
+      });
+    }
+  }
+  await commitChunks(ops);
+  return teacherIds;
+}
+
+async function restampMany(ids) {
+  for (const id of Array.from(new Set(ids || []))) await restampStudent(id);
+}
+
 app.get("/health", wrap(async (req, res) => {
   res.json({ ok: true, push: true });
 }));
@@ -883,7 +1307,7 @@ app.get("/health", wrap(async (req, res) => {
 app.get("/me", wrap(async (req, res) => {
   const user = await requireUser(req, res);
   if (!user) return;
-  res.json({ uid: user.uid, email: user.email, name: user.name, role: user.role });
+  res.json({ uid: user.uid, email: user.email, name: user.name, role: user.role, orgId: user.orgId });
 }));
 
 app.get("/bootstrap", wrap(async (req, res) => {
@@ -920,7 +1344,7 @@ app.post("/bootstrap", wrap(async (req, res) => {
 
   let user;
   try {
-    user = await auth.createUser({ email: email, password: password, displayName: name, emailVerified: true });
+    user = await auth.createUser({ email: email, password: password, displayName: name, emailVerified: false });
   } catch (e) {
     // Nothing was created, so the claim is handed back and the page can be used again.
     await claim.delete().catch(() => {});
@@ -964,11 +1388,33 @@ app.post("/settings/timezone", wrap(async (req, res) => {
 app.post("/scheduler/run", wrap(async (req, res) => {
   const user = await requireTutor(req, res);
   if (!user) return;
-  await runScheduler();
+  await runScheduler(true);
   res.json({ ok: true });
 }));
 
 /* invites */
+
+// Sign-ups through referral links, per UTC day: at most this many per link and in all.
+// Assumption: a small tutoring business gets far fewer genuine referral sign-ups than
+// this; the limits only stop someone creating accounts in bulk with a link.
+const REFERRAL_SIGNUPS_PER_LINK_PER_DAY = 3;
+const REFERRAL_SIGNUPS_PER_DAY = 20;
+
+// Takes one sign-up slot for today, or returns false when the day's limit is reached.
+async function takeReferralSignupSlot(code) {
+  const ref = db.collection("config").doc("referralSignups");
+  const today = new Date().toISOString().slice(0, 10);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const data = snap.exists && snap.data().day === today ? snap.data() : { day: today, total: 0, perLink: {} };
+    const perLink = data.perLink || {};
+    const used = Number(perLink[code] || 0);
+    if (Number(data.total || 0) >= REFERRAL_SIGNUPS_PER_DAY || used >= REFERRAL_SIGNUPS_PER_LINK_PER_DAY) return false;
+    perLink[code] = used + 1;
+    tx.set(ref, { day: today, total: Number(data.total || 0) + 1, perLink: perLink, updatedAt: TS.now() });
+    return true;
+  });
+}
 
 async function studentByToken(token) {
   const snap = await db.collection("students").where("inviteToken", "==", token).limit(1).get();
@@ -1001,20 +1447,24 @@ app.post("/invite/:token/register", wrap(async (req, res) => {
     if (!newName) return res.status(400).json({ error: "Enter your name." });
     if (!newEmail || !newEmail.includes("@")) return res.status(400).json({ error: "Enter a valid email address." });
     if (newPassword.length < 8) return res.status(400).json({ error: "Use a password of at least 8 characters." });
+    // A referral link needs no sign-in, so the number of accounts it can make is limited.
+    if (!(await takeReferralSignupSlot(req.params.token))) {
+      return res.status(429).json({ error: "Too many sign-ups through this link today. Please try again tomorrow or ask your tutor for an invite." });
+    }
     let newUser;
     try {
-      newUser = await auth.createUser({ email: newEmail, password: newPassword, displayName: newName, emailVerified: true });
+      newUser = await auth.createUser({ email: newEmail, password: newPassword, displayName: newName, emailVerified: false });
     } catch (e) {
       return res.status(400).json({ error: "Could not create the account. That email may already be registered." });
     }
-    const ref = await db.collection("students").add({
-      user: newUser.uid, inviteToken: "", inviteEmail: newEmail, name: newName, note: "",
+    const ref = await db.collection("students").add(Object.assign({
+      user: newUser.uid, inviteToken: "", inviteEmail: newEmail, name: newName,
       bought: 0, packageSize: 0, remaining: 0, perWeek: 0, threshold: 2, paused: false,
-      slots: [], phone: "", referralCode: randomToken(), referredBy: referrer.id,
+      slots: [], referralCode: randomToken(), referredBy: referrer.id,
       createdAt: TS.now(), updatedAt: TS.now()
-    });
-    await db.collection("users").doc(newUser.uid).set({ name: newName, email: newEmail, role: "student", createdAt: TS.now() });
-    await db.collection("referrals").add({ referrer: referrer.id, newStudent: ref.id, code: req.params.token, bonus: false, createdAt: TS.now() });
+    }, newStudentFields(referrer.orgId)));
+    await db.collection("users").doc(newUser.uid).set(Object.assign({ name: newName, email: newEmail, role: "student", createdAt: TS.now() }, orgField(referrer)));
+    await db.collection("referrals").add(Object.assign({ referrer: referrer.id, newStudent: ref.id, code: req.params.token, bonus: false, createdAt: TS.now() }, orgField(referrer)));
     if (referrer.user) {
       await notifyUser(referrer.user, { type: "referral", title: "Your friend signed up", body: newName + " joined through your link. You get a free lesson when they buy a package of " + REFERRAL_MIN_PACKAGE + " lessons or more." });
     }
@@ -1030,61 +1480,43 @@ app.post("/invite/:token/register", wrap(async (req, res) => {
   if (!email || !email.includes("@")) return res.status(400).json({ error: "Enter a valid email address." });
   if (password.length < 8) return res.status(400).json({ error: "Use a password of at least 8 characters." });
 
+  // The invite is claimed in a transaction before the account is made, so two people
+  // opening the same link at the same moment cannot both create an account for it.
+  const token = req.params.token;
+  const studentRef = db.collection("students").doc(student.id);
+  const claimed = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(studentRef);
+    if (!snap.exists) return false;
+    const now = snap.data();
+    if (now.user || now.inviteToken !== token) return false;
+    tx.update(studentRef, { inviteToken: "", updatedAt: TS.now() });
+    return true;
+  });
+  if (!claimed) return res.status(409).json({ error: "This invite has already been used. Sign in instead." });
+
   let user;
   try {
-    user = await auth.createUser({ email: email, password: password, displayName: name, emailVerified: true });
+    user = await auth.createUser({ email: email, password: password, displayName: name, emailVerified: false });
   } catch (e) {
+    // No account was made, so the link is handed back and can be used again.
+    await studentRef.update({ inviteToken: token, updatedAt: TS.now() }).catch(() => {});
     return res.status(400).json({ error: "Could not create the account. That email may already be registered." });
   }
 
-  const batch = db.batch();
-  batch.set(db.collection("users").doc(user.uid), { name: name, email: email, role: "student", createdAt: TS.now() });
-  batch.update(db.collection("students").doc(student.id), { user: user.uid, inviteToken: "", updatedAt: TS.now() });
+  const ops = [
+    (batch) => batch.set(db.collection("users").doc(user.uid), Object.assign({ name: name, email: email, role: "student", createdAt: TS.now() }, orgField(student))),
+    (batch) => batch.update(studentRef, { user: user.uid, updatedAt: TS.now() })
+  ];
   for (const coll of ["lessons", "history"]) {
     const rows = await db.collection(coll).where("student", "==", student.id).get();
     rows.docs.forEach((d) => {
-      if (!d.data().user) batch.update(d.ref, { user: user.uid });
+      if (!d.data().user) ops.push((batch) => batch.update(d.ref, { user: user.uid }));
     });
   }
-  await batch.commit();
+  await commitChunks(ops);
 
   await notifyUser(user.uid, { type: "welcome", title: "Welcome, " + name, body: "Your lessons, package and notifications will appear here." });
   res.status(201).json({ ok: true, email: email });
-}));
-
-// The student's own referral link, so they can bring a friend.
-app.get("/my/referral", wrap(async (req, res) => {
-  const user = await requireUser(req, res);
-  if (!user) return;
-  const snap = await db.collection("students").where("user", "==", user.uid).limit(1).get();
-  if (snap.empty) return res.json({ code: "", link: "" });
-  const student = Object.assign({ id: snap.docs[0].id }, snap.docs[0].data());
-  const code = await ensureReferralCode(student);
-  res.json({ code: code, link: "/invite/" + code });
-}));
-
-// Every referral, so the tutor can see what was given and why.
-app.get("/referrals", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
-  const snap = await db.collection("referrals").orderBy("createdAt", "desc").limit(200).get();
-  const map = await studentsMap();
-  const list = snap.docs.map((d) => {
-    const r = d.data();
-    const referrer = map[r.referrer];
-    const fresh = map[r.newStudent];
-    return {
-      id: d.id,
-      referrer: referrer ? referrer.name : "Removed student",
-      referrerId: r.referrer,
-      newStudent: fresh ? fresh.name : "Removed student",
-      newStudentId: r.newStudent,
-      bonus: r.bonus === true,
-      skipped: r.skipped === true,
-      note: r.note || "",
-      createdAt: iso(r.createdAt)
-    };
-  });
-  res.json({ referrals: list });
 }));
 
 // The student's own referral link, so they can bring a friend.
@@ -1155,56 +1587,106 @@ function readStudentBody(body) {
 }
 
 app.post("/students", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireTutor(req, res);
+  if (!me) return;
   const parsed = readStudentBody(req.body);
   if (parsed.error) return res.status(400).json({ error: parsed.error });
   const price = parseMoney(req.body.amount);
   if (!price.ok) return res.status(400).json({ error: "Price must be a number, for example 600." });
+  const chosenTeachers = await validStaffIds(req.body.teachers, me.orgId);
   if (!req.body.allowClash) {
     for (const slot of parsed.value.slots || []) {
-      const names = await weeklyClash(slot.day, slot.time, {});
+      const names = await weeklyClash(slot.day, slot.time, { teachers: chosenTeachers });
       if (names.length) {
         return res.status(409).json({ clash: true, error: clashText(names, DAY_NAMES[Number(slot.day)] + " " + slot.time) });
       }
     }
   }
-  const ref = await db.collection("students").add(Object.assign({ user: "", inviteToken: "", createdAt: TS.now(), updatedAt: TS.now() }, parsed.value));
-  const student = Object.assign({ id: ref.id }, parsed.value, { user: "" });
+  const access = newStudentFields(me.orgId);
+  access.teachers = chosenTeachers;
+  access.teacherIds = access.teachers.slice().sort();
+  const split = splitPrivate(parsed.value);
+  const ref = db.collection("students").doc();
+  const batch = db.batch();
+  batch.set(ref, Object.assign({ user: "", inviteToken: "", createdAt: TS.now(), updatedAt: TS.now() }, split.pub, access));
+  batch.set(privateRef(ref.id), Object.assign({ updatedAt: TS.now() }, split.priv));
+  await batch.commit();
+  const student = Object.assign({ id: ref.id }, split.pub, access, { user: "" });
   await addHistory(student, "start", student.remaining, student.remaining, "Package of " + student.bought + " lessons");
   await addPayment(student, student.bought, price.value, !!req.body.paid, "First package");
   await refreshUnpaid(student.id);
   await generateForStudent(student, await appTimezone());
-  res.status(201).json({ student: serialize(await ref.get()) });
+  res.status(201).json({ student: await studentResponse(ref.id) });
 }));
 
 app.patch("/students/:id", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
-  const current = await getStudent(req.params.id);
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const current = await withPrivate(await getStudent(req.params.id));
   if (!current) return res.status(404).json({ error: "Student not found." });
 
   const merged = readStudentBody(Object.assign({}, current, req.body));
   if (merged.error) return res.status(400).json({ error: merged.error });
   const next = merged.value;
   const slotsChanged = JSON.stringify(current.slots || []) !== JSON.stringify(next.slots);
-  const remainingChanged = Number(current.remaining) !== next.remaining;
   const nameChanged = current.name !== next.name;
   const pausedChanged = !!current.paused !== !!next.paused;
+  const archivedNow = !current.archived && !!next.archived;
+  const restoredNow = !!current.archived && !next.archived;
   if (slotsChanged && !req.body.allowClash) {
     for (const slot of next.slots || []) {
-      const names = await weeklyClash(slot.day, slot.time, { studentId: current.id });
+      const names = await weeklyClash(slot.day, slot.time, { studentId: current.id,
+        teachers: req.body.teachers !== undefined ? await validStaffIds(req.body.teachers, current.orgId || me.orgId) : current.teachers });
       if (names.length) {
         return res.status(409).json({ clash: true, error: clashText(names, DAY_NAMES[Number(slot.day)] + " " + slot.time) });
       }
     }
   }
 
-  await db.collection("students").doc(current.id).update(Object.assign({ updatedAt: TS.now() }, next));
+  let teachersChanged = false;
+  if (req.body.teachers !== undefined) {
+    const teachers = await validStaffIds(req.body.teachers, current.orgId || me.orgId);
+    if (teachers.join() !== (current.teachers || []).join()) {
+      next.teachers = teachers;
+      teachersChanged = true;
+    }
+  }
+  // The edit form holds the counts as they were when it was opened. A count the tutor
+  // did not touch (equal to the "...Before" value the form sends) keeps the value
+  // stored now, so a lesson marked done while the form was open is not undone.
+  // Without a "...Before" value (an older copy of the app) the sent count is used.
+  const untouched = (key) => req.body[key] === undefined ||
+    (req.body[key + "Before"] !== undefined && Number(req.body[key]) === Number(req.body[key + "Before"]));
+  const keepRemaining = untouched("remaining");
+  const keepBought = untouched("bought");
+  const split = splitPrivate(next);
+  const studentRef = db.collection("students").doc(current.id);
+  const historyRef = db.collection("history").doc();
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(studentRef);
+    if (!snap.exists) throw new Refused("Student not found.", 404);
+    const stored = snap.data();
+    const before = Number(stored.remaining || 0);
+    const fields = Object.assign({}, split.pub, { updatedAt: TS.now() });
+    PRIVATE_FIELDS.forEach((k) => { fields[k] = FieldValue.delete(); });
+    if (keepRemaining) fields.remaining = before;
+    if (keepBought) fields.bought = Number(stored.bought || 0) || fields.bought;
+    tx.update(studentRef, fields);
+    tx.set(privateRef(current.id), Object.assign({ updatedAt: TS.now() }, split.priv), { merge: true });
+    if (fields.remaining !== before) {
+      tx.set(historyRef, historyData(current.id, stored, "adjust", fields.remaining - before, fields.remaining,
+        cleanText(req.body.adjustNote, 200) || "Edited by tutor"));
+    }
+  });
+  if (teachersChanged) await restampStudent(current.id);
   const student = await getStudent(current.id);
   const timeZone = await appTimezone();
 
-  if (remainingChanged) {
-    await addHistory(student, "adjust", next.remaining - Number(current.remaining), next.remaining, cleanText(req.body.adjustNote, 200) || "Edited by tutor");
-  }
+  let lessonsCancelled = 0;
+  let lessonsRestored = 0;
+  if (archivedNow) lessonsCancelled = await cancelForArchive(current.id);
+  // Put back before the weekly times are filled in below, so they are not booked twice.
+  if (restoredNow) lessonsRestored = await restoreAfterArchive(current.id);
   if (slotsChanged) {
     await dropFutureLessons(student.id);
     await clearSkips(student.id);
@@ -1230,7 +1712,7 @@ app.patch("/students/:id", wrap(async (req, res) => {
   }
   await generateForStudent(student, timeZone);
   await generateForStudentGroups(student, timeZone);
-  res.json({ student: serialize(await db.collection("students").doc(current.id).get()) });
+  res.json({ student: await studentResponse(current.id), lessonsCancelled: lessonsCancelled, lessonsRestored: lessonsRestored });
 }));
 
 app.delete("/students/:id", wrap(async (req, res) => {
@@ -1252,6 +1734,7 @@ app.delete("/students/:id", wrap(async (req, res) => {
     devices.docs.forEach((d) => batch.delete(d.ref));
   }
   batch.delete(db.collection("students").doc(student.id));
+  batch.delete(privateRef(student.id));
   await batch.commit();
 
   for (const doc of groupsSnap.docs) {
@@ -1285,14 +1768,31 @@ app.post("/students/:id/invite", wrap(async (req, res) => {
 }));
 
 // Puts a lesson back on the schedule and gives the lesson back to the student.
+// The lesson's status is checked inside the transaction, so undoing the same lesson
+// twice gives the lesson back only once.
 async function undoLessonDone(lesson, student, timeZone) {
-  await db.collection("lessons").doc(lesson.id).update({ status: "scheduled", markedByDay: null, updatedAt: TS.now() });
-  const counted = !!lesson.alreadyCounted;
-  const remaining = counted ? Number(student.remaining) : Number(student.remaining) + 1;
-  if (!counted) {
-    await db.collection("students").doc(student.id).update({ remaining: remaining, updatedAt: TS.now() });
-  }
-  await addHistory(student, "undo", counted ? 0 : 1, remaining, "Lesson on " + whenText(lesson.start, timeZone) + (counted ? " (already counted in the package)" : "") + " put back");
+  const lessonRef = db.collection("lessons").doc(lesson.id);
+  const studentRef = db.collection("students").doc(student.id);
+  const historyRef = db.collection("history").doc();
+  const result = await db.runTransaction(async (tx) => {
+    const [lSnap, sSnap] = await Promise.all([tx.get(lessonRef), tx.get(studentRef)]);
+    if (!lSnap.exists) throw new Refused("Lesson not found.", 404, "gone");
+    if (!sSnap.exists) throw new Refused("Student not found.", 404, "gone");
+    const l = lSnap.data();
+    if (l.status !== "done") throw new Refused("That lesson is not marked as done.", 409, "not-done");
+    const s = sSnap.data();
+    const counted = !!l.alreadyCounted;
+    const before = Number(s.remaining || 0);
+    const remaining = counted ? before : before + 1;
+    tx.update(lessonRef, { status: "scheduled", markedByDay: null, updatedAt: TS.now() });
+    if (!counted) tx.update(studentRef, { remaining: remaining, updatedAt: TS.now() });
+    const note = (l.groupName ? "Group lesson on " : "Lesson on ") + whenText(l.start, timeZone) +
+      (counted ? " (already counted in the package)" : "") + " put back";
+    tx.set(historyRef, historyData(student.id, s, "undo", counted ? 0 : 1, remaining, note));
+    return { remaining: remaining, counted: counted };
+  });
+  const remaining = result.remaining;
+  const counted = result.counted;
   if (student.user) {
     await notifyUser(student.user, {
       type: "schedule",
@@ -1306,21 +1806,44 @@ async function undoLessonDone(lesson, student, timeZone) {
 // Marks one lesson done and takes one lesson from the student's package.
 // A lesson that was already counted when the package was set up keeps the count
 // as it is, so the package is not charged for it twice.
+// The lesson must still be on the schedule and the package must still have a lesson
+// left at the moment of writing, both checked inside the transaction. A second tap
+// on "done" is then refused instead of taking a second lesson off the package.
+// Refused codes: "no-lessons" (package empty), "not-scheduled" (already done or cancelled).
 async function markLessonDone(lesson, student, timeZone, marker) {
-  if (lesson) {
-    const change = { status: "done", requestStatus: "", updatedAt: TS.now() };
-    if (marker) change.markedByDay = marker;
-    await db.collection("lessons").doc(lesson.id).update(change);
-  }
-  const counted = !!(lesson && lesson.alreadyCounted);
-  const remaining = counted ? Number(student.remaining) : Number(student.remaining) - 1;
-  if (!counted) {
-    await db.collection("students").doc(student.id).update({ remaining: remaining, updatedAt: TS.now() });
-  }
-  const note = lesson
-    ? (lesson.groupName ? "Group lesson on " : "Lesson on ") + whenText(lesson.start, timeZone) + (counted ? " (already counted in the package)" : "")
-    : "Lesson taken";
-  await addHistory(student, "lesson", counted ? 0 : -1, remaining, note);
+  const lessonRef = lesson ? db.collection("lessons").doc(lesson.id) : null;
+  const studentRef = db.collection("students").doc(student.id);
+  const historyRef = db.collection("history").doc();
+  const result = await db.runTransaction(async (tx) => {
+    const [sSnap, lSnap] = await Promise.all([tx.get(studentRef), lessonRef ? tx.get(lessonRef) : Promise.resolve(null)]);
+    if (!sSnap.exists) throw new Refused("Student not found.", 404, "gone");
+    let l = null;
+    if (lessonRef) {
+      if (!lSnap.exists) throw new Refused("Lesson not found.", 404, "gone");
+      l = lSnap.data();
+      if (l.status !== "scheduled") {
+        throw new Refused(l.status === "done" ? "That lesson is already marked done." : "That lesson is no longer on the schedule.", 409, "not-scheduled");
+      }
+    }
+    const s = sSnap.data();
+    const counted = !!(l && l.alreadyCounted);
+    const before = Number(s.remaining || 0);
+    if (!counted && before <= 0) throw new Refused("No lessons left. Add a new package first.", 400, "no-lessons");
+    const remaining = counted ? before : before - 1;
+    if (lessonRef) {
+      const change = { status: "done", requestStatus: "", updatedAt: TS.now() };
+      if (marker) change.markedByDay = marker;
+      tx.update(lessonRef, change);
+    }
+    if (!counted) tx.update(studentRef, { remaining: remaining, updatedAt: TS.now() });
+    const note = l
+      ? (l.groupName ? "Group lesson on " : "Lesson on ") + whenText(l.start, timeZone) + (counted ? " (already counted in the package)" : "")
+      : "Lesson taken";
+    tx.set(historyRef, historyData(student.id, s, "lesson", counted ? 0 : -1, remaining, note));
+    return { remaining: remaining, counted: counted };
+  });
+  const remaining = result.remaining;
+  const counted = result.counted;
   if (student.user) {
     await notifyUser(student.user, {
       type: "schedule",
@@ -1334,17 +1857,45 @@ async function markLessonDone(lesson, student, timeZone, marker) {
 const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 // The tutor cannot be in two places at once: this finds the lessons that clash.
-async function lessonClash(start, excludeStudentId) {
+// Who teaches something: the teachers listed, or the owner when nobody is listed.
+// Two lessons clash only when they share a teacher, so teachers work in parallel,
+// and with nobody assigned (as before teachers existed) everything clashes as it did.
+function teachingSet(list) {
+  const l = (Array.isArray(list) ? list : []).filter(Boolean);
+  return l.length ? l : ["(owner)"];
+}
+
+// The people a student's individual lessons belong to: own teachers and active cover.
+function studentTeachers(s) {
+  return s ? (s.teachers || []).concat(activeCover(s)) : [];
+}
+
+function shareTeacher(a, b) {
+  const x = teachingSet(a);
+  const y = teachingSet(b);
+  return x.some((u) => y.indexOf(u) !== -1);
+}
+
+async function lessonClash(start, excludeStudentId, teachers) {
   const snap = await db.collection("lessons")
     .where("status", "==", "scheduled")
     .where("start", "==", TS.fromDate(start))
     .get();
   if (snap.empty) return [];
   const map = await studentsMap();
+  const groupsById = {};
+  for (const d of snap.docs) {
+    const g = d.data().group;
+    if (g && !(g in groupsById)) groupsById[g] = await getGroup(g);
+  }
   const names = [];
   snap.docs.forEach((d) => {
     const l = d.data();
     if (excludeStudentId && l.student === excludeStudentId) return;
+    const other = l.group
+      ? groupTeachers(groupsById[l.group])
+      : (map[l.student] ? (map[l.student].teachers || []).concat(activeCover(map[l.student])) : []);
+    if (!shareTeacher(teachers, other)) return;
     const s = map[l.student];
     names.push(l.groupName || (s ? s.name : "another student"));
   });
@@ -1368,6 +1919,7 @@ async function weeklyClash(day, time, subject) {
     if (own.studentId && d.id === own.studentId) return;
     if (own.groupId && members.indexOf(d.id) !== -1) return;
     if (s.paused) return;
+    if (!shareTeacher(own.teachers, s.teachers)) return;
     if (hasSlot(s.slots)) names.push(s.name);
   });
   groupsSnap.docs.forEach((d) => {
@@ -1376,6 +1928,7 @@ async function weeklyClash(day, time, subject) {
     const gMembers = Array.isArray(g.members) ? g.members : [];
     if (own.groupId && gMembers.some((id) => members.indexOf(id) !== -1)) return;
     if (own.studentId && gMembers.indexOf(own.studentId) !== -1) return;
+    if (!shareTeacher(own.teachers, g.teachers)) return;
     if (hasSlot(g.slots)) names.push(g.name);
   });
   return names;
@@ -1387,27 +1940,36 @@ function clashText(names, when) {
 }
 
 app.post("/students/:id/lesson-done", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
-  const student = await getStudent(req.params.id);
-  if (!student) return res.status(404).json({ error: "Student not found." });
+  const me = await requireStaff(req, res);
+  if (!me) return;
+  const student = await staffStudent(me, req.params.id, res);
+  if (!student) return;
 
   let lesson = null;
   if (req.body.lessonId) {
     lesson = await getLesson(req.body.lessonId);
     if (lesson && lesson.student !== student.id) lesson = null;
+    if (lesson && !(await canActOnLesson(me, lesson, student))) {
+      return res.status(403).json({ error: "This lesson is taught by another teacher." });
+    }
   }
   if (!lesson) {
+    // The next scheduled lesson the caller teaches. For the owner that is simply the next one.
     const snap = await db.collection("lessons")
-      .where("student", "==", student.id).where("status", "==", "scheduled").orderBy("start").limit(1).get();
-    if (!snap.empty) lesson = Object.assign({ id: snap.docs[0].id }, snap.docs[0].data());
+      .where("student", "==", student.id).where("status", "==", "scheduled").orderBy("start").limit(isOwner(me) ? 1 : 20).get();
+    for (const d of snap.docs) {
+      const l = Object.assign({ id: d.id }, d.data());
+      if (await canActOnLesson(me, l, student)) { lesson = l; break; }
+    }
+    if (!lesson && !teachesStudent(me, student)) {
+      return res.status(403).json({ error: "There is no lesson of yours to mark for this student." });
+    }
   }
-  // A lesson that was already counted in the package does not use a lesson up.
-  if (!lesson || !lesson.alreadyCounted) {
-    if (Number(student.remaining) <= 0) return res.status(400).json({ error: "No lessons left. Add a new package first." });
-  }
+  // Whether a lesson is left, and whether the lesson is still open, is checked inside
+  // markLessonDone's transaction; a refusal becomes the answer to this request.
   const timeZone = await appTimezone();
-  const remaining = await markLessonDone(lesson, student, timeZone);
-  res.json({ student: serialize(await db.collection("students").doc(student.id).get()), lesson: lesson });
+  await markLessonDone(lesson, student, timeZone);
+  res.json({ student: await studentResponse(student.id, me), lesson: lesson });
 }));
 
 // The tutor can set a new password for a student who cannot sign in.
@@ -1434,11 +1996,10 @@ app.post("/students/:id/package", wrap(async (req, res) => {
   if (!price.ok) return res.status(400).json({ error: "Price must be a number, for example 600." });
   const student = await getStudent(req.params.id);
   if (!student) return res.status(404).json({ error: "Student not found." });
-  const remaining = Number(student.remaining) + size;
   // "bought" is everything the student can still take, so leftover lessons stay counted.
-  await db.collection("students").doc(student.id).update({ remaining: remaining, bought: remaining, packageSize: size, updatedAt: TS.now() });
-  const updated = await getStudent(student.id);
-  await addHistory(updated, "package", size, remaining, cleanText(req.body.note, 200));
+  const updated = await changeCount(student.id, size, "package", cleanText(req.body.note, 200),
+    (s, remaining) => ({ bought: remaining, packageSize: size }));
+  const remaining = updated.remaining;
   await addPayment(updated, size, price.value, !!req.body.paid, cleanText(req.body.note, 200));
   await refreshUnpaid(updated.id);
   if (updated.user) {
@@ -1448,7 +2009,7 @@ app.post("/students/:id/package", wrap(async (req, res) => {
   const fresh = await getStudent(student.id);
   await generateForStudent(fresh, await appTimezone());
   await generateForStudentGroups(fresh, await appTimezone());
-  res.json({ student: serialize(await db.collection("students").doc(student.id).get()) });
+  res.json({ student: await studentResponse(student.id) });
 }));
 
 app.post("/students/:id/adjust", wrap(async (req, res) => {
@@ -1457,17 +2018,16 @@ app.post("/students/:id/adjust", wrap(async (req, res) => {
   if (remaining === null) return res.status(400).json({ error: "Lessons left cannot be negative." });
   const student = await getStudent(req.params.id);
   if (!student) return res.status(404).json({ error: "Student not found." });
-  const delta = remaining - Number(student.remaining);
-  if (delta === 0) return res.json({ student: serialize(await db.collection("students").doc(student.id).get()) });
-  await db.collection("students").doc(student.id).update({ remaining: remaining, updatedAt: TS.now() });
-  const updated = await getStudent(student.id);
-  await addHistory(updated, "adjust", delta, remaining, cleanText(req.body.note, 200));
+  // The tutor sets the count to a number, so the change is worked out from the value
+  // stored at the moment of writing, not from the one read above.
+  const updated = await changeCount(student.id, () => remaining, "adjust", cleanText(req.body.note, 200));
+  if (!updated) return res.json({ student: await studentResponse(student.id) });
   if (updated.user) {
     await notifyUser(updated.user, { type: "package", title: "Your lesson count was updated", body: "You now have " + lessonsLeft(remaining) + " left." });
   }
   await generateForStudent(updated, await appTimezone());
   await generateForStudentGroups(updated, await appTimezone());
-  res.json({ student: serialize(await db.collection("students").doc(student.id).get()) });
+  res.json({ student: await studentResponse(student.id) });
 }));
 
 // Money on its own: a payment for a single lesson or part of a package, without adding
@@ -1487,9 +2047,13 @@ app.post("/students/:id/payment", wrap(async (req, res) => {
 
 // A link and materials for a student who is not in a group.
 app.post("/students/:id/materials", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
-  const student = await getStudent(req.params.id);
-  if (!student) return res.status(404).json({ error: "Student not found." });
+  const me = await requireStaff(req, res);
+  if (!me) return;
+  const student = await staffStudent(me, req.params.id, res);
+  if (!student) return;
+  if (!teachesStudent(me, student)) {
+    return res.status(403).json({ error: "Only " + student.name + "'s own teachers can do that." });
+  }
   const title = cleanText(req.body.title, 120);
   const url = cleanText(req.body.url, 400);
   if (!url || !/^https?:\/\//i.test(url)) return res.status(400).json({ error: "The link must start with http:// or https://." });
@@ -1505,19 +2069,224 @@ app.post("/students/:id/materials", wrap(async (req, res) => {
 }));
 
 app.delete("/students/:id/materials/:materialId", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
-  const student = await getStudent(req.params.id);
-  if (!student) return res.status(404).json({ error: "Student not found." });
+  const me = await requireStaff(req, res);
+  if (!me) return;
+  const student = await staffStudent(me, req.params.id, res);
+  if (!student) return;
+  if (!teachesStudent(me, student)) {
+    return res.status(403).json({ error: "Only " + student.name + "'s own teachers can do that." });
+  }
   const list = (Array.isArray(student.materials) ? student.materials : []).filter((m) => m.id !== req.params.materialId);
   await db.collection("students").doc(student.id).update({ materials: list, updatedAt: TS.now() });
   res.json({ ok: true });
 }));
 
 // The personal video call link of a student who is not in a group.
-app.post("/students/:id/link", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+// Cover: another teacher takes a student until a date (PLAN section 11). The owner sends the
+// whole list; it replaces the old one. While an entry is active the cover teacher sees the
+// student and acts on their individual lessons; the scheduler removes it when it ends.
+const COVER_MAX_DAYS = 90;
+const COVER_MAX_ENTRIES = 5;
+
+// Why one cover entry cannot be used, or "" when it can. Shared by single and bulk cover.
+function coverEntryError(student, uid, until, now) {
+  if (!uid) return "Choose who covers.";
+  if (!until || until.getTime() <= now) return "The cover must end in the future.";
+  if (until.getTime() > now + COVER_MAX_DAYS * 86400000) {
+    return "Cover can last " + COVER_MAX_DAYS + " days at most. For longer, make them a regular teacher instead.";
+  }
+  if (listHas(student.teachers, uid)) return "That person already teaches " + student.name + ".";
+  return "";
+}
+
+// A cover entry to store. Cover made by "Cover all" carries `for` (the absent teacher), so ending
+// it later finds the entry even if that teacher has since left the student or group; an entry
+// that stays in an edited list keeps it.
+function coverEntry(uid, until, previous) {
+  const old = (Array.isArray(previous) ? previous : []).find((c) => c && c.uid === uid);
+  const entry = { uid: uid, until: TS.fromDate(until) };
+  if (old && old.for) entry.for = old.for;
+  return entry;
+}
+
+app.post("/students/:id/cover", wrap(async (req, res) => {
+  const me = await requireTutor(req, res);
+  if (!me) return;
   const student = await getStudent(req.params.id);
   if (!student) return res.status(404).json({ error: "Student not found." });
+  const raw = Array.isArray(req.body.cover) ? req.body.cover : null;
+  if (!raw) return res.status(400).json({ error: "Send the cover list." });
+  if (raw.length > COVER_MAX_ENTRIES) return res.status(400).json({ error: "At most " + COVER_MAX_ENTRIES + " cover teachers at a time." });
+
+  const now = Date.now();
+  const kept = (Array.isArray(student.cover) ? student.cover : []).map((c) => c && c.uid);
+  const byUid = {};
+  for (const entry of raw) {
+    const uid = cleanText(entry && entry.uid, 128);
+    const until = toDate(entry && entry.until);
+    if (uid && listHas(student.teachers, uid) && kept.indexOf(uid) !== -1) continue; // now a permanent teacher
+    const problem = coverEntryError(student, uid, until, now);
+    if (problem) return res.status(400).json({ error: problem });
+    if (!byUid[uid] || byUid[uid].getTime() < until.getTime()) byUid[uid] = until;
+  }
+  const valid = await validStaffIds(Object.keys(byUid), student.orgId || me.orgId);
+  if (valid.length !== Object.keys(byUid).length) return res.status(400).json({ error: "Cover must be a staff account of this school." });
+
+  const before = activeCover(student);
+  const cover = valid.map((uid) => coverEntry(uid, byUid[uid], student.cover));
+  await db.collection("students").doc(student.id).update({ cover: cover, updatedAt: TS.now() });
+  await restampStudent(student.id);
+
+  // Tell each new cover teacher which student they now have.
+  const timeZone = await appTimezone();
+  for (const c of cover) {
+    if (before.indexOf(c.uid) !== -1) continue;
+    await notifyUser(c.uid, {
+      type: "schedule",
+      title: "You are covering " + student.name,
+      body: "Until " + whenText(c.until.toDate(), timeZone) + ". They are in your students list now."
+    });
+  }
+  res.json({ cover: cover.map((c) => ({ uid: c.uid, until: iso(c.until) })) });
+}));
+
+// Cover for a group: the substitute counts as one of the group's teachers until the entry ends,
+// so they see its members and run its lessons. Same shape and limits as a student's cover.
+app.post("/groups/:id/cover", wrap(async (req, res) => {
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const group = await getGroup(req.params.id);
+  if (!group) return res.status(404).json({ error: "Group not found." });
+  const raw = Array.isArray(req.body.cover) ? req.body.cover : null;
+  if (!raw) return res.status(400).json({ error: "Send the cover list." });
+  if (raw.length > COVER_MAX_ENTRIES) return res.status(400).json({ error: "At most " + COVER_MAX_ENTRIES + " cover teachers at a time." });
+
+  const now = Date.now();
+  const label = { teachers: group.teachers, name: group.name || "this group" };
+  const kept = (Array.isArray(group.cover) ? group.cover : []).map((c) => c && c.uid);
+  const byUid = {};
+  for (const entry of raw) {
+    const uid = cleanText(entry && entry.uid, 128);
+    const until = toDate(entry && entry.until);
+    if (uid && listHas(label.teachers, uid) && kept.indexOf(uid) !== -1) continue; // now a permanent teacher
+    const problem = coverEntryError(label, uid, until, now);
+    if (problem) return res.status(400).json({ error: problem });
+    if (!byUid[uid] || byUid[uid].getTime() < until.getTime()) byUid[uid] = until;
+  }
+  const valid = await validStaffIds(Object.keys(byUid), group.orgId || me.orgId);
+  if (valid.length !== Object.keys(byUid).length) return res.status(400).json({ error: "Cover must be a staff account of this school." });
+
+  const before = activeCover(group);
+  const cover = valid.map((uid) => coverEntry(uid, byUid[uid], group.cover));
+  await db.collection("groups").doc(group.id).update({ cover: cover, updatedAt: TS.now() });
+  await restampMany(Array.isArray(group.members) ? group.members : []);
+
+  const timeZone = await appTimezone();
+  for (const c of cover) {
+    if (before.indexOf(c.uid) !== -1) continue;
+    await notifyUser(c.uid, {
+      type: "schedule",
+      title: "You are covering " + (group.name || "a group"),
+      body: "Until " + whenText(c.until.toDate(), timeZone) + ". The group's lessons are yours to run until then."
+    });
+  }
+  res.json({ cover: cover.map((c) => ({ uid: c.uid, until: iso(c.until) })) });
+}));
+
+// Cover for all of one teacher's own students at once (a teacher away for a while), or end it.
+// Body: { by, until } or { by, end: true }. Covers the students whose own teachers include :uid
+// and the groups whose teachers include :uid.
+app.post("/tutors/:uid/cover", wrap(async (req, res) => {
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const absent = req.params.uid;
+  const by = cleanText(req.body.by, 128);
+  const end = req.body.end === true;
+  if (!by) return res.status(400).json({ error: "Choose who covers." });
+  if (by === absent) return res.status(400).json({ error: "Choose someone else to cover." });
+  const until = end ? null : toDate(req.body.until);
+  const now = Date.now();
+  if (!end) {
+    const problem = coverEntryError({ teachers: [], name: "" }, by, until, now);
+    if (problem) return res.status(400).json({ error: problem });
+  }
+  if (!(await validStaffIds([by], me.orgId)).length) return res.status(400).json({ error: "Cover must be a staff account of this school." });
+
+  // Adding: the absent teacher's own non-archived students and groups. Ending: those, archived
+  // ones too, and anything still carrying cover made for this absence (`for`), even where the
+  // absent teacher is no longer a teacher.
+  const madeFor = (x) => (Array.isArray(x.cover) ? x.cover : []).some((c) => c && c.uid === by && c.for === absent);
+  const inScope = (x) => (!me.orgId || !x.orgId || x.orgId === me.orgId) &&
+    (end ? (listHas(x.teachers, absent) || madeFor(x)) : (listHas(x.teachers, absent) && !x.archived));
+  const snap = end ? await db.collection("students").get()
+    : await db.collection("students").where("teachers", "array-contains", absent).get();
+  const students = snap.docs.map((d) => Object.assign({ id: d.id }, d.data())).filter(inScope);
+  const changed = [];
+  const skipped = [];
+  for (const st of students) {
+    const current = (Array.isArray(st.cover) ? st.cover : []).filter((c) => c && c.uid);
+    let next;
+    if (end) {
+      next = current.filter((c) => c.uid !== by);
+      if (next.length === current.length) continue;
+    } else {
+      if (listHas(st.teachers, by)) { skipped.push({ id: st.id, name: st.name, reason: "already their teacher" }); continue; }
+      const mine = current.find((c) => c.uid === by);
+      if (mine && toDate(mine.until).getTime() >= until.getTime()) continue; // already covered at least that long
+      next = current.filter((c) => c.uid !== by);
+      if (next.length >= COVER_MAX_ENTRIES) { skipped.push({ id: st.id, name: st.name, reason: "already has " + COVER_MAX_ENTRIES + " cover teachers" }); continue; }
+      next.push({ uid: by, until: TS.fromDate(until), for: absent });
+    }
+    await db.collection("students").doc(st.id).update({ cover: next, updatedAt: TS.now() });
+    await restampStudent(st.id);
+    changed.push({ id: st.id, name: st.name });
+  }
+
+  const groupsSnap = end ? await db.collection("groups").get()
+    : await db.collection("groups").where("teachers", "array-contains", absent).get();
+  const groups = groupsSnap.docs.map((d) => Object.assign({ id: d.id }, d.data())).filter(inScope);
+  const changedGroups = [];
+  for (const g of groups) {
+    const current = (Array.isArray(g.cover) ? g.cover : []).filter((c) => c && c.uid);
+    let next;
+    if (end) {
+      next = current.filter((c) => c.uid !== by);
+      if (next.length === current.length) continue;
+    } else {
+      if (listHas(g.teachers, by)) { skipped.push({ id: g.id, name: g.name, group: true, reason: "already teaches the group" }); continue; }
+      const mine = current.find((c) => c.uid === by);
+      if (mine && toDate(mine.until).getTime() >= until.getTime()) continue;
+      next = current.filter((c) => c.uid !== by);
+      if (next.length >= COVER_MAX_ENTRIES) { skipped.push({ id: g.id, name: g.name, group: true, reason: "already has " + COVER_MAX_ENTRIES + " cover teachers" }); continue; }
+      next.push({ uid: by, until: TS.fromDate(until), for: absent });
+    }
+    await db.collection("groups").doc(g.id).update({ cover: next, updatedAt: TS.now() });
+    await restampMany(Array.isArray(g.members) ? g.members : []);
+    changedGroups.push({ id: g.id, name: g.name || "" });
+  }
+
+  if (changed.length || changedGroups.length) {
+    const timeZone = await appTimezone();
+    const parts = [];
+    if (changed.length) parts.push(changed.length + (changed.length === 1 ? " student" : " students"));
+    if (changedGroups.length) parts.push(changedGroups.length + (changedGroups.length === 1 ? " group" : " groups"));
+    const names = changed.concat(changedGroups).map((x) => x.name).join(", ");
+    await notifyUser(by, end
+      ? { type: "schedule", title: "Your cover has ended", body: parts.join(" and ") + " back with their teacher: " + names + "." }
+      : { type: "schedule", title: "You are covering " + parts.join(" and "),
+          body: "Until " + whenText(until, timeZone) + ": " + names + "." });
+  }
+  res.json({ changed: changed, groups: changedGroups, skipped: skipped });
+}));
+
+app.post("/students/:id/link", wrap(async (req, res) => {
+  const me = await requireStaff(req, res);
+  if (!me) return;
+  const student = await staffStudent(me, req.params.id, res);
+  if (!student) return;
+  if (!teachesStudent(me, student)) {
+    return res.status(403).json({ error: "Only " + student.name + "'s own teachers can do that." });
+  }
   const url = cleanText(req.body.callUrl, 400);
   if (url && !/^https?:\/\//i.test(url)) return res.status(400).json({ error: "The link must start with http:// or https://." });
   await db.collection("students").doc(student.id).update({ callUrl: url, updatedAt: TS.now() });
@@ -1525,12 +2294,16 @@ app.post("/students/:id/link", wrap(async (req, res) => {
 }));
 
 app.post("/students/:id/notify", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireStaff(req, res);
+  if (!me) return;
   const title = cleanText(req.body.title, 120);
   const text = cleanText(req.body.body, 300);
   if (!title) return res.status(400).json({ error: "Write a short message first." });
-  const student = await getStudent(req.params.id);
-  if (!student) return res.status(404).json({ error: "Student not found." });
+  const student = await staffStudent(me, req.params.id, res);
+  if (!student) return;
+  if (!teachesStudent(me, student)) {
+    return res.status(403).json({ error: "Only " + student.name + "'s own teachers can do that." });
+  }
   if (!student.user) return res.status(400).json({ error: student.name + " has not created an account yet." });
   const result = await notifyUser(student.user, { type: "schedule", title: title, body: text });
   res.json({ ok: true, pushed: result ? result.sent : 0 });
@@ -1539,9 +2312,16 @@ app.post("/students/:id/notify", wrap(async (req, res) => {
 /* lessons */
 
 app.post("/lessons", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
-  const student = await getStudent(cleanText(req.body.studentId, 60));
-  if (!student) return res.status(404).json({ error: "Student not found." });
+  const me = await requireStaff(req, res);
+  if (!me) return;
+  const student = await staffStudent(me, cleanText(req.body.studentId, 60), res);
+  if (!student) return;
+  if (!teachesStudent(me, student)) {
+    return res.status(403).json({ error: "Only " + student.name + "'s own teachers can add lessons." });
+  }
+  if (!isOwner(me) && req.body.alreadyCounted) {
+    return res.status(403).json({ error: "Only the owner can add a lesson that was already counted in the package." });
+  }
   const start = toDate(req.body.start);
   if (!start) return res.status(400).json({ error: "Choose a date and time." });
   const duration = int(req.body.duration, 10, 240) || 60;
@@ -1567,13 +2347,13 @@ app.post("/lessons", wrap(async (req, res) => {
 
   // The tutor cannot teach two students at the same time.
   if (!req.body.allowClash) {
-    const busy = await lessonClash(start, student.id);
+    const busy = await lessonClash(start, student.id, (student.teachers || []).concat(activeCover(student)));
     if (busy.length) {
       return res.status(409).json({ clash: true, error: clashText(busy, whenText(start, await appTimezone())) });
     }
   }
 
-  const ref = await db.collection("lessons").add({
+  const ref = await db.collection("lessons").add(Object.assign({
     student: student.id,
     user: student.user || "",
     source: "manual",
@@ -1588,7 +2368,7 @@ app.post("/lessons", wrap(async (req, res) => {
     requestStatus: "",
     createdAt: TS.now(),
     updatedAt: TS.now()
-  });
+  }, accessFields(student)));
   if (student.user) {
     await notifyUser(student.user, { type: "schedule", title: "New lesson scheduled", body: whenText(start, await appTimezone()) });
   }
@@ -1596,11 +2376,15 @@ app.post("/lessons", wrap(async (req, res) => {
 }));
 
 app.patch("/lessons/:id", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
-  const lesson = await getLesson(req.params.id);
-  if (!lesson) return res.status(404).json({ error: "Lesson not found." });
+  const me = await requireStaff(req, res);
+  if (!me) return;
+  const allowed = await staffLesson(me, req.params.id, res);
+  if (!allowed) return;
+  // A teacher's form may echo the flag back unchanged; only a change is refused.
+  if (!isOwner(me) && req.body.alreadyCounted !== undefined && !!req.body.alreadyCounted !== !!allowed.alreadyCounted) {
+    return res.status(403).json({ error: "Only the owner can change how a lesson counts in the package." });
+  }
   const patch = { updatedAt: TS.now() };
-  const oldStart = toDate(lesson.start);
   let newStart = null;
   if (req.body.start !== undefined) {
     const start = toDate(req.body.start);
@@ -1614,29 +2398,45 @@ app.patch("/lessons/:id", wrap(async (req, res) => {
     if (["scheduled", "done", "cancelled"].indexOf(req.body.status) === -1) return res.status(400).json({ error: "Unknown status." });
     patch.status = req.body.status;
   }
-  const flagged = req.body.alreadyCounted === undefined ? !!lesson.alreadyCounted : !!req.body.alreadyCounted;
-  if (flagged !== !!lesson.alreadyCounted) patch.alreadyCounted = flagged;
-  await db.collection("lessons").doc(lesson.id).update(patch);
+  const timeZone = await appTimezone();
 
-  // The package pays for a lesson that is done and was not already counted, so the
-  // count follows the lesson when its status or its flag changes. A cancelled
-  // lesson never changes the count: the student keeps the credit.
-  const newStatus = patch.status || lesson.status;
-  const statusSwap = (lesson.status === "done" && newStatus === "scheduled") ||
-    (lesson.status === "scheduled" && newStatus === "done");
-  const flagSwap = flagged !== !!lesson.alreadyCounted;
-  const wasCharged = lesson.status === "done" && !lesson.alreadyCounted;
-  const isCharged = newStatus === "done" && !flagged;
-  if ((statusSwap || (flagSwap && lesson.status === "done")) && wasCharged !== isCharged) {
-    const owner = await getStudent(lesson.student);
-    if (owner) {
-      const left = Math.max(0, Number(owner.remaining) + (isCharged ? -1 : 1));
-      await db.collection("students").doc(owner.id).update({ remaining: left, updatedAt: TS.now() });
-      await addHistory(owner, isCharged ? "lesson" : "undo", isCharged ? -1 : 1, left,
-        (lesson.groupName ? "Group lesson on " : "Lesson on ") + whenText(lesson.start, await appTimezone()) +
-        (flagged ? " (already counted in the package)" : "") + (isCharged ? "" : " put back"));
+  // The lesson and its student's count are read and written in one transaction, so
+  // the count follows the lesson as it is stored now, not as it was a moment ago.
+  const lessonRef = db.collection("lessons").doc(req.params.id);
+  const historyRef = db.collection("history").doc();
+  const lesson = await db.runTransaction(async (tx) => {
+    const lSnap = await tx.get(lessonRef);
+    if (!lSnap.exists) throw new Refused("Lesson not found.", 404);
+    const current = Object.assign({ id: lSnap.id }, lSnap.data());
+    const ownerRef = current.student ? db.collection("students").doc(current.student) : null;
+    const oSnap = ownerRef ? await tx.get(ownerRef) : null;
+
+    const change = Object.assign({}, patch);
+    const flagged = req.body.alreadyCounted === undefined ? !!current.alreadyCounted : !!req.body.alreadyCounted;
+    if (flagged !== !!current.alreadyCounted) change.alreadyCounted = flagged;
+    tx.update(lessonRef, change);
+
+    // The package pays for a lesson that is done and was not already counted, so the
+    // count follows the lesson when its status or its flag changes. A cancelled
+    // lesson never changes the count: the student keeps the credit.
+    const newStatus = change.status || current.status;
+    const statusSwap = (current.status === "done" && newStatus === "scheduled") ||
+      (current.status === "scheduled" && newStatus === "done");
+    const flagSwap = flagged !== !!current.alreadyCounted;
+    const wasCharged = current.status === "done" && !current.alreadyCounted;
+    const isCharged = newStatus === "done" && !flagged;
+    if ((statusSwap || (flagSwap && current.status === "done")) && wasCharged !== isCharged && oSnap && oSnap.exists) {
+      const owner = oSnap.data();
+      const before = Number(owner.remaining || 0);
+      const left = Math.max(0, before + (isCharged ? -1 : 1));
+      tx.update(ownerRef, { remaining: left, updatedAt: TS.now() });
+      tx.set(historyRef, historyData(current.student, owner, isCharged ? "lesson" : "undo", left - before, left,
+        (current.groupName ? "Group lesson on " : "Lesson on ") + whenText(current.start, timeZone) +
+        (flagged ? " (already counted in the package)" : "") + (isCharged ? "" : " put back")));
     }
-  }
+    return current;
+  });
+  const oldStart = toDate(lesson.start);
 
   // A weekly or group time that is given up must not be filled in again by the scheduler.
   const recurring = lesson.source === "weekly" || lesson.source === "group";
@@ -1709,11 +2509,15 @@ app.post("/lessons/:id/request", wrap(async (req, res) => {
 
   const timeZone = await appTimezone();
   const who = student ? student.name : "A student";
-  await notifyTutors({
+  // The student cannot see the tutor's other lessons, so the request is accepted
+  // either way; the tutor is told about a clash here and asked again on approval.
+  const busy = type === "reschedule" ? await lessonClash(toDate(patch.requestStart), lesson.student, studentTeachers(student)) : [];
+  await notifyStaff(student, {
     type: "request",
     title: who + (type === "cancel" ? " asked to cancel a lesson" : " asked to move a lesson"),
     body: whenText(lesson.start, timeZone) +
       (type === "reschedule" && patch.requestStart ? " → " + whenText(patch.requestStart, timeZone) : "") +
+      (busy.length ? " (clashes with " + busy.join(", ") + ")" : "") +
       (patch.requestNote ? " — " + patch.requestNote : "")
   });
   res.json({ lesson: serialize(await db.collection("lessons").doc(lesson.id).get()) });
@@ -1735,7 +2539,7 @@ app.post("/lessons/:id/withdraw", wrap(async (req, res) => {
     requestType: "", requestStart: null, requestNote: "", requestStatus: "", updatedAt: TS.now()
   });
 
-  await notifyTutors({
+  await notifyStaff(student, {
     type: "request",
     title: (student ? student.name : "A student") + " took back their request",
     body: whenText(lesson.start, await appTimezone())
@@ -1744,12 +2548,21 @@ app.post("/lessons/:id/withdraw", wrap(async (req, res) => {
 }));
 
 app.post("/lessons/:id/decision", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
-  const lesson = await getLesson(req.params.id);
-  if (!lesson) return res.status(404).json({ error: "Lesson not found." });
+  const me = await requireStaff(req, res);
+  if (!me) return;
+  const lesson = await staffLesson(me, req.params.id, res);
+  if (!lesson) return;
   if (lesson.requestStatus !== "pending") return res.status(400).json({ error: "There is no open request for this lesson." });
 
   const approve = !!req.body.approve;
+  // Moving to a time the tutor already teaches at needs a second yes.
+  if (approve && lesson.requestType === "reschedule" && lesson.requestStart && !req.body.allowClash) {
+    const newStart = toDate(lesson.requestStart);
+    const busy = await lessonClash(newStart, lesson.student, studentTeachers(await getStudent(lesson.student)));
+    if (busy.length) {
+      return res.status(409).json({ clash: true, error: clashText(busy, whenText(newStart, await appTimezone())) });
+    }
+  }
   const student = await getStudent(lesson.student);
   const target = lesson.user || (student && student.user);
   const patch = { requestStatus: approve ? "approved" : "declined", updatedAt: TS.now() };
@@ -1782,7 +2595,8 @@ app.post("/lessons/:id/decision", wrap(async (req, res) => {
 
 // Every lesson of a day that has already happened, marked done in one go.
 app.post("/day/done", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireStaff(req, res);
+  if (!me) return;
   const day = parseDay(req.body.date);
   if (!day) return res.status(400).json({ error: "Choose a date." });
   const timeZone = await appTimezone();
@@ -1801,10 +2615,18 @@ app.post("/day/done", wrap(async (req, res) => {
     const lesson = Object.assign({ id: doc.id }, doc.data());
     const start = toDate(lesson.start);
     if (!start || start.getTime() > now) continue; // only what has already happened
+    if (!(await canActOnLesson(me, lesson))) continue; // a teacher marks only their own lessons
     const student = await getStudent(lesson.student);
-    // A lesson that was already counted in the package does not use a lesson up.
-    if (!student || (!lesson.alreadyCounted && Number(student.remaining) <= 0)) { skipped++; continue; }
-    await markLessonDone(lesson, student, timeZone, "day:" + dayKey(day));
+    if (!student) { skipped++; continue; }
+    // A lesson that was already counted in the package does not use a lesson up; an
+    // empty package, or a lesson marked done meanwhile, is checked in the transaction.
+    try {
+      await markLessonDone(lesson, student, timeZone, "day:" + dayKey(day));
+    } catch (e) {
+      if (!(e instanceof Refused)) throw e;
+      if (e.code !== "not-scheduled") skipped++;
+      continue;
+    }
     done += 1;
     names.push(student.name);
   }
@@ -1813,7 +2635,8 @@ app.post("/day/done", wrap(async (req, res) => {
 
 // Puts back the lessons that were marked done for a whole day in one go.
 app.post("/day/undo", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireStaff(req, res);
+  if (!me) return;
   const day = parseDay(req.body.date);
   if (!day) return res.status(400).json({ error: "Choose a date." });
   const timeZone = await appTimezone();
@@ -1830,9 +2653,15 @@ app.post("/day/undo", wrap(async (req, res) => {
   for (const doc of snap.docs) {
     const lesson = Object.assign({ id: doc.id }, doc.data());
     if (lesson.markedByDay !== marker) continue;
+    if (!(await canActOnLesson(me, lesson))) continue;
     const student = await getStudent(lesson.student);
     if (!student) continue;
-    await undoLessonDone(lesson, student, timeZone);
+    try {
+      await undoLessonDone(lesson, student, timeZone);
+    } catch (e) {
+      if (!(e instanceof Refused)) throw e;
+      continue; // already put back by another request
+    }
     putBack += 1;
     names.push(student.name);
   }
@@ -1883,18 +2712,33 @@ async function maybeGrantReferralBonus(student, size) {
     const slots = (await packagesBought(referrer.id)) - (await bonusesGiven(referrer.id));
     if (slots <= 0) {
       await doc.ref.update({ skipped: true, note: "This student has already used their bonus for the package they bought." });
-      await notifyTutors({ type: "referral", title: "No referral bonus left", body: referrer.name + " has already used their bonus for this package." });
+      await notifyOwners({ type: "referral", title: "No referral bonus left", body: referrer.name + " has already used their bonus for this package." }, referrer.orgId);
       continue;
     }
+    // The bonus is claimed and both counts raised in one transaction, so two packages
+    // added at the same moment cannot both pay out the same referral.
+    const note = "Free lesson for a friend who bought a package of " + size + " lessons";
+    const people = [student.id, referrer.id];
+    const given = await db.runTransaction(async (tx) => {
+      const refNow = await tx.get(doc.ref);
+      if (!refNow.exists || refNow.data().bonus === true) return false;
+      const snaps = await Promise.all(people.map((id) => tx.get(db.collection("students").doc(id))));
+      if (snaps.some((sn) => !sn.exists)) return false;
+      snaps.forEach((sn) => {
+        const s = sn.data();
+        const remaining = Number(s.remaining || 0) + 1;
+        tx.update(sn.ref, { remaining: remaining, bought: Number(s.bought || 0) + 1, updatedAt: TS.now() });
+        tx.set(db.collection("history").doc(), historyData(sn.id, s, "referral", 1, remaining, note));
+      });
+      tx.update(doc.ref, { bonus: true, bonusAt: TS.now() });
+      return true;
+    });
+    if (!given) continue;
     for (const s of [student, referrer]) {
-      const remaining = Number(s.remaining) + 1;
-      await db.collection("students").doc(s.id).update({ remaining: remaining, bought: Number(s.bought || 0) + 1, updatedAt: TS.now() });
-      await addHistory(s, "referral", 1, remaining, "Free lesson for a friend who bought a package of " + size + " lessons");
       if (s.user) {
         await notifyUser(s.user, { type: "referral", title: "You have been given a free lesson", body: "Your friend bought a package of " + size + " lessons, so a free lesson was added to your package." });
       }
     }
-    await doc.ref.update({ bonus: true, bonusAt: TS.now() });
     return true;
   }
   return null;
@@ -1902,13 +2746,27 @@ async function maybeGrantReferralBonus(student, size) {
 /* ---------- groups ---------- */
 
 app.get("/groups", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireStaff(req, res);
+  if (!me) return;
   const [groupsSnap, map] = await Promise.all([db.collection("groups").get(), studentsMap()]);
-  const groups = groupsSnap.docs.map((d) => {
+  // A teacher gets the groups they teach and the groups of the students they can see.
+  // Classmates they cannot see are listed by name only, and nobody but the owner gets "unpaid".
+  const visible = groupsSnap.docs.filter((d) => {
+    if (isOwner(me)) return true;
+    const g = Object.assign({ id: d.id }, d.data());
+    return teachesGroup(me, g) || (Array.isArray(g.members) ? g.members : []).some((id) => canSeeStudent(me, map[id]));
+  });
+  const groups = visible.map((d) => {
     const g = serializeGroup(d);
+    g.teaching = teachesGroup(me, Object.assign({ id: d.id }, d.data()));
     g.memberDetails = (Array.isArray(g.members) ? g.members : []).map((id) => {
       const s = map[id];
       if (!s) return null;
+      if (!canSeeStudent(me, s)) return { id: s.id, name: s.name, limited: true };
+      if (!isOwner(me)) {
+        return { id: s.id, name: s.name, remaining: Number(s.remaining || 0), bought: Number(s.bought || 0),
+          paused: !!s.paused, hasAccount: !!s.user };
+      }
       return {
         id: s.id,
         name: s.name,
@@ -1926,7 +2784,9 @@ app.get("/groups", wrap(async (req, res) => {
 }));
 
 app.post("/groups", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const groupTeachers = await validStaffIds(req.body.teachers, me.orgId);
   const parsed = readGroupBody(req.body);
   if (parsed.error) return res.status(400).json({ error: parsed.error });
   const members = await validMemberIds(req.body.members);
@@ -1935,16 +2795,17 @@ app.post("/groups", wrap(async (req, res) => {
   }
   if (!req.body.allowClash) {
     for (const slot of parsed.value.slots || []) {
-      const names = await weeklyClash(slot.day, slot.time, { members: members });
+      const names = await weeklyClash(slot.day, slot.time, { members: members, teachers: groupTeachers });
       if (names.length) {
         return res.status(409).json({ clash: true, error: clashText(names, DAY_NAMES[Number(slot.day)] + " " + slot.time) });
       }
     }
   }
-  const ref = await db.collection("groups").add(Object.assign({ members: members, createdAt: TS.now(), updatedAt: TS.now() }, parsed.value));
+  const ref = await db.collection("groups").add(Object.assign({ members: members, teachers: groupTeachers, createdAt: TS.now(), updatedAt: TS.now() }, parsed.value, orgField(me)));
   const group = await getGroup(ref.id);
   const map = await studentsMap();
   await generateForGroup(group, map, await appTimezone());
+  await restampMany(members);
   for (const id of members) {
     const student = map[id];
     if (student && student.user) {
@@ -1956,7 +2817,8 @@ app.post("/groups", wrap(async (req, res) => {
 
 // Members are changed through the member endpoints, so a simple save never drops anyone.
 app.patch("/groups/:id", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireTutor(req, res);
+  if (!me) return;
   const current = await getGroup(req.params.id);
   if (!current) return res.status(404).json({ error: "Group not found." });
 
@@ -1968,13 +2830,22 @@ app.patch("/groups/:id", wrap(async (req, res) => {
   const callChanged = (current.callUrl || "") !== (next.callUrl || "");
   if (slotsChanged && !req.body.allowClash) {
     for (const slot of next.slots || []) {
-      const names = await weeklyClash(slot.day, slot.time, { groupId: current.id, members: Array.isArray(current.members) ? current.members : [] });
+      const names = await weeklyClash(slot.day, slot.time, { groupId: current.id, members: Array.isArray(current.members) ? current.members : [],
+        teachers: req.body.teachers !== undefined ? await validStaffIds(req.body.teachers, current.orgId || me.orgId) : current.teachers });
       if (names.length) {
         return res.status(409).json({ clash: true, error: clashText(names, DAY_NAMES[Number(slot.day)] + " " + slot.time) });
       }
     }
   }
 
+  let teachersChanged = false;
+  if (req.body.teachers !== undefined) {
+    const teachers = await validStaffIds(req.body.teachers, current.orgId || me.orgId);
+    if (teachers.join() !== (current.teachers || []).join()) {
+      next.teachers = teachers;
+      teachersChanged = true;
+    }
+  }
   await db.collection("groups").doc(current.id).update(Object.assign({ updatedAt: TS.now() }, next));
   const group = await getGroup(current.id);
   const map = await studentsMap();
@@ -1986,6 +2857,7 @@ app.patch("/groups/:id", wrap(async (req, res) => {
   }
   if (nameChanged || slotsChanged) await refreshGroupSnapshots(group, map);
   await generateForGroup(group, map, timeZone);
+  if (teachersChanged || slotsChanged) await restampMany(Array.isArray(group.members) ? group.members : []);
 
   for (const id of (Array.isArray(group.members) ? group.members : [])) {
     const student = map[id];
@@ -2012,6 +2884,7 @@ app.delete("/groups/:id", wrap(async (req, res) => {
   const ops = posts.docs.map((d) => (batch) => batch.delete(d.ref));
   ops.push((batch) => batch.delete(db.collection("groups").doc(group.id)));
   await commitChunks(ops);
+  await restampMany(Array.isArray(group.members) ? group.members : []);
 
   for (const id of (Array.isArray(group.members) ? group.members : [])) {
     const student = map[id];
@@ -2044,6 +2917,7 @@ app.post("/groups/:id/members", wrap(async (req, res) => {
   const map = await studentsMap();
   await refreshGroupSnapshots(updated, map);
   await generateForGroup(updated, map, await appTimezone(), student.id);
+  await restampStudent(student.id);
   if (student.user) {
     await notifyUser(student.user, { type: "group", title: "You joined " + updated.name, body: "Your group lessons are now on your schedule." });
   }
@@ -2065,6 +2939,7 @@ app.delete("/groups/:id/members/:studentId", wrap(async (req, res) => {
   await deleteGroupSkips(group.id, student.id);
   const map = await studentsMap();
   await refreshGroupSnapshots(updated, map);
+  await restampStudent(student.id);
   if (student.user) {
     await notifyUser(student.user, {
       type: "group",
@@ -2090,14 +2965,16 @@ app.post("/groups/:id/package", wrap(async (req, res) => {
   const map = await studentsMap();
   let students = 0;
   for (const id of (Array.isArray(group.members) ? group.members : [])) {
-    const student = map[id];
-    if (!student) continue;
-    const remaining = Number(student.remaining || 0) + size;
-    await db.collection("students").doc(id).update({ remaining: remaining, bought: remaining, packageSize: size, updatedAt: TS.now() });
-    student.remaining = remaining;
-    student.bought = remaining;
-    student.packageSize = size;
-    await addHistory(student, "package", size, remaining, note);
+    if (!map[id]) continue;
+    let student;
+    try {
+      student = await changeCount(id, size, "package", note, (s, remaining) => ({ bought: remaining, packageSize: size }));
+    } catch (e) {
+      if (e instanceof Refused) continue; // removed meanwhile
+      throw e;
+    }
+    map[id] = student;
+    const remaining = student.remaining;
     await addPayment(student, size, price.value, paid, note);
     await refreshUnpaid(id);
     if (student.user) {
@@ -2118,9 +2995,10 @@ function wantedStudents(body) {
 }
 
 app.post("/group-lessons/done", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireStaff(req, res);
+  if (!me) return;
   const group = await getGroup(cleanText(req.body.groupId, 60));
-  if (!group) return res.status(404).json({ error: "Group not found." });
+  if (!group || !teachesGroup(me, group)) return res.status(404).json({ error: "Group not found." });
   const rows = await groupLessonsAt(group.id, req.body.start);
   if (!rows.length) return res.status(404).json({ error: "There is no group lesson at that time." });
   const wanted = wantedStudents(req.body);
@@ -2134,17 +3012,15 @@ app.post("/group-lessons/done", wrap(async (req, res) => {
   for (const lesson of targets) {
     const student = map[lesson.student];
     if (!student) continue;
-    if (Number(student.remaining) <= 0) {
-      skipped.push(student.name);
+    // markLessonDone checks, inside its transaction, that the lesson is still open
+    // and a lesson is left. It also leaves a lesson that was already counted in the
+    // package at the same count, as a single lesson does.
+    try {
+      await markLessonDone(lesson, student, timeZone);
+    } catch (e) {
+      if (!(e instanceof Refused)) throw e;
+      if (e.code === "no-lessons") skipped.push(student.name);
       continue;
-    }
-    const remaining = Number(student.remaining) - 1;
-    await db.collection("lessons").doc(lesson.id).update({ status: "done", requestStatus: "", updatedAt: TS.now() });
-    await db.collection("students").doc(student.id).update({ remaining: remaining, updatedAt: TS.now() });
-    student.remaining = remaining;
-    await addHistory(student, "lesson", -1, remaining, "Group lesson on " + whenText(lesson.start, timeZone));
-    if (student.user) {
-      await notifyUser(student.user, { type: "schedule", title: "Lesson marked done", body: "You have " + lessonsLeft(remaining) + " left." });
     }
     done += 1;
   }
@@ -2152,9 +3028,10 @@ app.post("/group-lessons/done", wrap(async (req, res) => {
 }));
 
 app.post("/group-lessons/undo", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireStaff(req, res);
+  if (!me) return;
   const group = await getGroup(cleanText(req.body.groupId, 60));
-  if (!group) return res.status(404).json({ error: "Group not found." });
+  if (!group || !teachesGroup(me, group)) return res.status(404).json({ error: "Group not found." });
   const rows = await groupLessonsAt(group.id, req.body.start);
   if (!rows.length) return res.status(404).json({ error: "There is no group lesson at that time." });
   const wanted = wantedStudents(req.body);
@@ -2167,17 +3044,11 @@ app.post("/group-lessons/undo", wrap(async (req, res) => {
   for (const lesson of targets) {
     const student = map[lesson.student];
     if (!student) continue;
-    const remaining = Number(student.remaining) + 1;
-    await db.collection("lessons").doc(lesson.id).update({ status: "scheduled", updatedAt: TS.now() });
-    await db.collection("students").doc(student.id).update({ remaining: remaining, updatedAt: TS.now() });
-    student.remaining = remaining;
-    await addHistory(student, "undo", 1, remaining, "Undid group lesson on " + whenText(lesson.start, timeZone));
-    if (student.user) {
-      await notifyUser(student.user, {
-        type: "schedule",
-        title: "A lesson was put back on the schedule",
-        body: whenText(lesson.start, timeZone) + " — you have " + lessonsLeft(remaining) + " left."
-      });
+    try {
+      await undoLessonDone(lesson, student, timeZone);
+    } catch (e) {
+      if (!(e instanceof Refused)) throw e;
+      continue; // already put back by another request
     }
     restored += 1;
   }
@@ -2186,9 +3057,10 @@ app.post("/group-lessons/undo", wrap(async (req, res) => {
 
 // Move, cancel or put back a group lesson. Only the tutor does this.
 app.patch("/group-lessons", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireStaff(req, res);
+  if (!me) return;
   const group = await getGroup(cleanText(req.body.groupId, 60));
-  if (!group) return res.status(404).json({ error: "Group not found." });
+  if (!group || !teachesGroup(me, group)) return res.status(404).json({ error: "Group not found." });
   const rows = await groupLessonsAt(group.id, req.body.start);
   if (!rows.length) return res.status(404).json({ error: "There is no group lesson at that time." });
 
@@ -2295,7 +3167,7 @@ app.post("/lessons/:id/absent", wrap(async (req, res) => {
 
   const note = cleanText(req.body.note, 300);
   await db.collection("lessons").doc(lesson.id).update({ absentNotice: { note: note, at: TS.now() }, updatedAt: TS.now() });
-  await notifyTutors({
+  await notifyStaff(student, {
     type: "request",
     title: (student ? student.name : "A student") + " can't attend a group lesson",
     body: whenText(lesson.start, await appTimezone()) + (note ? " — " + note : ""),
@@ -2307,28 +3179,30 @@ app.post("/lessons/:id/absent", wrap(async (req, res) => {
 /* links and materials */
 
 app.get("/groups/:id/posts", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireStaff(req, res);
+  if (!me) return;
   const group = await getGroup(req.params.id);
-  if (!group) return res.status(404).json({ error: "Group not found." });
+  if (!group || !teachesGroup(me, group)) return res.status(404).json({ error: "Group not found." });
   res.json({ posts: await groupPosts(group.id) });
 }));
 
 app.post("/groups/:id/posts", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireStaff(req, res);
+  if (!me) return;
   const group = await getGroup(req.params.id);
-  if (!group) return res.status(404).json({ error: "Group not found." });
+  if (!group || !teachesGroup(me, group)) return res.status(404).json({ error: "Group not found." });
   const title = cleanText(req.body.title, 120);
   if (!title) return res.status(400).json({ error: "Give the material a title." });
   const url = cleanUrl(req.body.url);
   if (!url) return res.status(400).json({ error: "The link must start with http:// or https://." });
 
-  const ref = await db.collection("groupPosts").add({
+  const ref = await db.collection("groupPosts").add(Object.assign({
     group: group.id,
     title: title,
     url: url,
     note: cleanText(req.body.note, 300),
     createdAt: TS.now()
-  });
+  }, orgField(group)));
   const map = await studentsMap();
   for (const id of (Array.isArray(group.members) ? group.members : [])) {
     const student = map[id];
@@ -2345,7 +3219,9 @@ app.post("/groups/:id/posts", wrap(async (req, res) => {
 }));
 
 app.delete("/groups/:id/posts/:postId", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireStaff(req, res);
+  if (!me) return;
+  if (!teachesGroup(me, await getGroup(req.params.id))) return res.status(404).json({ error: "Group not found." });
   const ref = db.collection("groupPosts").doc(req.params.postId);
   const snap = await ref.get();
   if (!snap.exists || snap.data().group !== req.params.id) return res.status(404).json({ error: "Material not found." });
@@ -2391,7 +3267,7 @@ app.post("/me/message", wrap(async (req, res) => {
   const snap = await db.collection("students").where("user", "==", user.uid).limit(1).get();
   const student = snap.empty ? null : Object.assign({ id: snap.docs[0].id }, snap.docs[0].data());
   const who = student ? student.name : (user.email || "A student");
-  await notifyTutors({
+  await notifyStaff(student, {
     type: "message",
     title: who + ": " + (title || "Message"),
     body: text,
@@ -2405,9 +3281,10 @@ app.post("/me/message", wrap(async (req, res) => {
 
 // Put a lesson that was marked done by mistake back on the schedule.
 app.post("/lessons/:id/undo-done", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
-  const lesson = await getLesson(req.params.id);
-  if (!lesson) return res.status(404).json({ error: "Lesson not found." });
+  const me = await requireStaff(req, res);
+  if (!me) return;
+  const lesson = await staffLesson(me, req.params.id, res);
+  if (!lesson) return;
   if (lesson.status !== "done") return res.status(400).json({ error: "That lesson is not marked as done." });
   const student = await getStudent(lesson.student);
   if (!student) return res.status(404).json({ error: "Student not found." });
@@ -2548,15 +3425,16 @@ app.post("/schedule/restore-date", wrap(async (req, res) => {
 
 // One student with the email address of the account they registered with.
 app.get("/students/:id", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
-  const student = await getStudent(req.params.id);
-  if (!student) return res.status(404).json({ error: "Student not found." });
+  const me = await requireStaff(req, res);
+  if (!me) return;
+  const student = await staffStudent(me, req.params.id, res);
+  if (!student) return;
   let account = null;
   if (student.user) {
     const snap = await db.collection("users").doc(student.user).get();
     if (snap.exists) account = { email: snap.data().email || "", name: snap.data().name || "" };
   }
-  res.json({ student: serialize(await db.collection("students").doc(student.id).get()), account: account });
+  res.json({ student: await studentResponse(student.id, me), account: account });
 }));
 
 app.get("/payments", wrap(async (req, res) => {
@@ -2619,20 +3497,24 @@ app.post("/settings/currency", wrap(async (req, res) => {
 app.get("/tutors", wrap(async (req, res) => {
   const me = await requireTutor(req, res);
   if (!me) return;
-  const snap = await db.collection("users").where("role", "==", "tutor").get();
-  const list = snap.docs.map((d) => ({
-    uid: d.id,
-    name: d.data().name || "",
-    email: d.data().email || "",
-    createdAt: iso(d.data().createdAt),
-    self: d.id === me.uid
-  }));
+  const snap = await db.collection("users").where("role", "in", ["tutor", "teacher"]).get();
+  const list = snap.docs
+    .filter((d) => !me.orgId || !d.data().orgId || d.data().orgId === me.orgId)
+    .map((d) => ({
+      uid: d.id,
+      name: d.data().name || "",
+      email: d.data().email || "",
+      role: d.data().role,
+      createdAt: iso(d.data().createdAt),
+      self: d.id === me.uid
+    }));
   list.sort((a, b) => (a.self === b.self ? a.name.localeCompare(b.name) : a.self ? -1 : 1));
   res.json({ tutors: list });
 }));
 
 app.post("/tutors", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
+  const me = await requireTutor(req, res);
+  if (!me) return;
   const name = cleanText(req.body.name, 80);
   const email = cleanText(req.body.email, 120).toLowerCase();
   const password = String(req.body.password || "");
@@ -2640,11 +3522,12 @@ app.post("/tutors", wrap(async (req, res) => {
   if (password.length < 8) return res.status(400).json({ error: "Use a password of at least 8 characters." });
   let user;
   try {
-    user = await auth.createUser({ email: email, password: password, displayName: name, emailVerified: true });
+    user = await auth.createUser({ email: email, password: password, displayName: name, emailVerified: false });
   } catch (e) {
     return res.status(400).json({ error: "Could not create the account. Is that email already used?" });
   }
-  await db.collection("users").doc(user.uid).set({ name: name, email: email, role: "tutor", createdAt: TS.now() });
+  // New staff are teachers: they see only the students assigned to them (PLAN 8.4).
+  await db.collection("users").doc(user.uid).set(Object.assign({ name: name, email: email, role: "teacher", createdAt: TS.now() }, orgField(me)));
   res.status(201).json({ ok: true, uid: user.uid });
 }));
 
@@ -2653,7 +3536,38 @@ app.delete("/tutors/:uid", wrap(async (req, res) => {
   if (!me) return;
   if (req.params.uid === me.uid) return res.status(400).json({ error: "You cannot remove your own account here." });
   const snap = await db.collection("users").doc(req.params.uid).get();
-  if (!snap.exists || snap.data().role !== "tutor") return res.status(404).json({ error: "Tutor not found." });
+  if (!snap.exists || (snap.data().role !== "tutor" && snap.data().role !== "teacher")) {
+    return res.status(404).json({ error: "Staff member not found." });
+  }
+  // Take them off every student and group first, so nobody keeps access through a list.
+  const uid = req.params.uid;
+  const touched = [];
+  const assigned = await db.collection("students").where("teacherIds", "array-contains", uid).get();
+  for (const d of assigned.docs) {
+    const x = d.data();
+    await d.ref.update({
+      teachers: (Array.isArray(x.teachers) ? x.teachers : []).filter((t) => t !== uid),
+      cover: (Array.isArray(x.cover) ? x.cover : []).filter((c) => c && c.uid !== uid),
+      updatedAt: TS.now()
+    });
+    touched.push(d.id);
+  }
+  // Groups they teach or cover. Cover holds { uid, until }, which array-contains cannot
+  // match on a uid, so every group is looked at.
+  const allGroups = await db.collection("groups").get();
+  for (const d of allGroups.docs) {
+    const g = d.data();
+    const teachers = Array.isArray(g.teachers) ? g.teachers : [];
+    const cover = Array.isArray(g.cover) ? g.cover : [];
+    if (teachers.indexOf(uid) === -1 && !cover.some((c) => c && c.uid === uid)) continue;
+    await d.ref.update({
+      teachers: teachers.filter((t) => t !== uid),
+      cover: cover.filter((c) => c && c.uid !== uid),
+      updatedAt: TS.now()
+    });
+    (Array.isArray(g.members) ? g.members : []).forEach((m) => touched.push(m));
+  }
+  await restampMany(touched);
 
   const batch = db.batch();
   const notes = await db.collection("notifications").where("user", "==", req.params.uid).get();
@@ -2677,15 +3591,23 @@ app.delete("/tutors/:uid", wrap(async (req, res) => {
 // Everything in one call, so the tutor can download a spreadsheet of the records.
 app.get("/export", wrap(async (req, res) => {
   if (!(await requireTutor(req, res))) return;
-  const [studentsSnap, lessonsSnap, historySnap, paymentsSnap, groupsSnap] = await Promise.all([
+  const [studentsSnap, lessonsSnap, historySnap, paymentsSnap, groupsSnap, privateSnap] = await Promise.all([
     db.collection("students").get(),
     db.collection("lessons").orderBy("start").get(),
     db.collection("history").orderBy("createdAt").get(),
     db.collection("payments").orderBy("createdAt").get(),
-    db.collection("groups").get()
+    db.collection("groups").get(),
+    db.collection("studentPrivate").get()
   ]);
+  const privateMap = {};
+  privateSnap.docs.forEach((d) => { privateMap[d.id] = d.data(); });
   res.json({
-    students: studentsSnap.docs.map(serialize),
+    students: studentsSnap.docs.map((d) => {
+      const o = serialize(d);
+      const p = privateMap[d.id] || {};
+      PRIVATE_FIELDS.forEach((k) => { o[k] = p[k] !== undefined ? p[k] : (o[k] || ""); });
+      return o;
+    }),
     lessons: lessonsSnap.docs.map(serialize),
     history: historySnap.docs.map(serialize),
     payments: paymentsSnap.docs.map(serializePayment),

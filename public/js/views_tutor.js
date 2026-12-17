@@ -1,6 +1,6 @@
 import { api, logout } from "./api.js";
-import { watchStudents, watchLessons, watchNotifications, historyForStudent, fetchLessonsRange, watchLessonsByStatus, fetchScheduledForStudent, watchPackageStarts, markNotificationRead } from "./data.js";
-import { esc, toDate, startOfDay, sameDay, dayLabel, monthLabel, fmtTime, fmtDate, fmtDateTime, fmtRelative, openModal, showFormError, toast, confirmAction, plural, toLocalInput, isOffline, runOutDate, daysUntil, fmtDateInZone } from "./util.js";
+import { watchStudents, watchLessons, watchNotifications, historyForStudent, fetchLessonsRange, watchLessonsByStatus, fetchScheduledForStudent, watchPackageStarts, setViewer, markNotificationRead } from "./data.js";
+import { esc, toDate, startOfDay, sameDay, dayLabel, monthLabel, fmtTime, fmtDate, fmtDateTime, fmtRelative, openModal as baseOpenModal, showFormError, toast, confirmAction, plural, toLocalInput, isOffline, runOutDate, daysUntil, fmtDateInZone } from "./util.js";
 import { headerHtml, handlePushAction, openNotifications, offlineBarHtml, updateOfflineBar, clearOfflineData } from "./views_common.js";
 import { handleInstallAction } from "./install.js";
 import { saveCache, readCache } from "./offline-cache.js";
@@ -23,17 +23,80 @@ function readStudentView() {
   }
 }
 
+// What only the owner (role "tutor") can do: money, packages, accounts, the school's timetable
+// and staff (PLAN section 8.2). For a teacher these controls are taken out of every screen
+// and dialog, and their clicks are ignored. The server refuses them in any case.
+const OWNER_ACTS = ["add-student", "edit-student", "package", "adjust", "archive-student", "restore-student",
+  "delete-lesson", "skip-date", "restore-date", "toggle-paid", "pay-all", "record-payment", "edit-payment", "export",
+  "add-group", "group-edit", "group-package", "group-delete", "archive-group", "restore-group", "settings"];
+const OWNER_ONLY = OWNER_ACTS.map((a) => '[data-act="' + a + '"]')
+  .concat(["[data-owner-only]", "[data-delete]", "[data-reset-password]", "[data-invite]", "[data-pay-box]",
+    "[data-add-member]", "[data-remove-member]", "[data-delete-group]", "[data-save-call]"]).join(",");
+
 export async function renderTutor(root, user, boot) {
   if (activeTutorCleanup) {
     try { activeTutorCleanup(); } catch (e) { /* already gone */ }
     activeTutorCleanup = null;
+  }
+  // The owner is role "tutor"; a teacher sees only their own students and lessons.
+  const owner = user.role !== "teacher";
+  setViewer({ role: user.role, uid: user.uid, orgId: user.orgId });
+
+  function stripOwnerOnly(el) {
+    if (owner || !el) return;
+    el.querySelectorAll(OWNER_ONLY).forEach((n) => n.remove());
+  }
+
+  function openModal(options) {
+    const modal = baseOpenModal(options);
+    stripOwnerOnly(modal.dialog);
+    return modal;
+  }
+
+  // Whether this user may act on a lesson (PLAN section 4.4): a group lesson belongs to the
+  // group's teachers, an individual lesson to the student's own teachers and active cover.
+  // Nested dates are not converted by data.js, so cover.until is a Firestore Timestamp when it
+  // comes from the database, and an ISO string when it comes back from the API.
+  function coverUntil(c) {
+    if (!c || !c.until) return null;
+    return typeof c.until.toDate === "function" ? c.until.toDate() : toDate(c.until);
+  }
+
+  function activeCoverOf(s) {
+    const now = Date.now();
+    return (Array.isArray(s && s.cover) ? s.cover : []).filter((c) => {
+      const until = coverUntil(c);
+      return c && c.uid && until && until.getTime() > now;
+    });
+  }
+
+  function coverActive(s) {
+    return activeCoverOf(s).some((c) => c.uid === user.uid);
+  }
+
+  function teachesStudent(s) {
+    if (owner) return true;
+    return !!s && ((Array.isArray(s.teachers) && s.teachers.indexOf(user.uid) !== -1) || coverActive(s));
+  }
+
+  function teachesGroup(groupId) {
+    if (owner) return true;
+    const g = state.groups.find((x) => x.id === groupId);
+    return !!(g && g.teaching);
+  }
+
+  function mayAct(lesson) {
+    if (owner) return true;
+    if (!lesson) return false;
+    if (lesson.group) return teachesGroup(lesson.group);
+    return teachesStudent(studentOf(lesson));
   }
   const state = {
     tab: "students", students: [], lessons: [], doneLessons: [], scheduledLessons: [], notifications: [], search: "",
     calMonth: monthStart(new Date()), calDay: "", calView: "calendar", calLessons: [],
     weekStart: mondayOf(new Date()), weekLessons: [],
     reportMonth: monthStart(new Date()), reportLessons: [],
-    payments: [], moneyLoaded: false, currency: "AED", timezone: "", packageStarts: {}, referrals: [], unmarked: [], unmarkedLoaded: false, cacheUsed: false, archivedView: { students: false, groups: false },
+    payments: [], moneyLoaded: false, staff: [], staffLoaded: false, currency: "AED", timezone: "", packageStarts: {}, referrals: [], unmarked: [], unmarkedLoaded: false, cacheUsed: false, archivedView: { students: false, groups: false },
     groups: [], groupsLoaded: false,
     attn: "", studentFilter: "all", studentView: readStudentView()
   };
@@ -45,7 +108,7 @@ export async function renderTutor(root, user, boot) {
 
   // Most changes arrive through the live listeners. Lessons outside that window are reloaded for the open month.
   function load() {
-    loadReferrals();
+    if (owner) loadReferrals();
     loadUnmarked();
     if (state.tab === "schedule") {
       if (state.calView === "week") loadWeek();
@@ -57,7 +120,11 @@ export async function renderTutor(root, user, boot) {
     }
   }
 
+  // The time zone is school-wide. It is set from the owner's device only when none is set
+  // yet; after that it changes only on purpose, so a device in another zone cannot move
+  // every reminder.
   function sendTimezone() {
+    if (!owner || state.timezone) return;
     try {
       const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
       if (timezone) api("POST", "/api/settings/timezone", { timezone: timezone }).catch(() => {});
@@ -91,10 +158,24 @@ export async function renderTutor(root, user, boot) {
       if (state.tab === "schedule") loadMonth();
       else render();
     }));
-    unsubs.push(watchLessonsByStatus("done", (list) => {
-      state.doneLessons = list;
-      render();
-    }));
+    // Done lessons are only counted from the start of each student's current package
+    // (see lessonCounts), so only those since the oldest current package are loaded.
+    // The listener starts once the package starts are known and moves when they do.
+    let doneStop = null;
+    let doneSince = -1;
+    // Restarted only when older lessons are needed. A later start date is covered by
+    // the list already loaded (lessonCounts filters by date), and every restart makes
+    // the database library cancel and reopen a connection request.
+    const watchDone = (since) => {
+      if (doneStop && since >= doneSince) return;
+      if (doneStop) doneStop();
+      doneSince = since;
+      doneStop = watchLessonsByStatus("done", (list) => {
+        state.doneLessons = list;
+        render();
+      }, since ? new Date(since) : null);
+    };
+    unsubs.push(() => { if (doneStop) doneStop(); });
     unsubs.push(watchLessonsByStatus("scheduled", (list) => {
       state.scheduledLessons = list;
       render();
@@ -108,6 +189,11 @@ export async function renderTutor(root, user, boot) {
         if (!map[h.student] || ms > map[h.student]) map[h.student] = ms;
       });
       state.packageStarts = map;
+      // The oldest current package among students who are not archived. A student with
+      // no package record yet is counted from that date too.
+      const active = state.students.length ? state.students.filter((st) => !st.archived) : null;
+      const starts = (active ? active.map((st) => map[st.id]) : Object.keys(map).map((k) => map[k])).filter(Boolean);
+      watchDone(starts.length ? Math.min.apply(null, starts) : 0);
       render();
     }));
     unsubs.push(watchNotifications(user.uid, (list) => {
@@ -118,14 +204,16 @@ export async function renderTutor(root, user, boot) {
       render();
     }));
     started = true;
-    sendTimezone();
     loadSettings();
-    loadMoney();
+    if (owner) {
+      loadMoney();
+      loadStaff();
+    }
     loadGroups();
     // Lessons that were never marked are looked up right away, so the warning in the Today panel
     // is there when the page opens and not only after the first action.
     loadUnmarked();
-    loadReferrals();
+    if (owner) loadReferrals();
   }
 
   async function loadSettings() {
@@ -133,6 +221,7 @@ export async function renderTutor(root, user, boot) {
       const res = await api("GET", "/api/settings");
       state.currency = res.currency || "AED";
       state.timezone = res.timezone || "";
+      sendTimezone();
       render();
     } catch (e) {
       // keep the default
@@ -149,6 +238,36 @@ export async function renderTutor(root, user, boot) {
       state.moneyLoaded = true;
     }
     render();
+  }
+
+  // Staff accounts, for the teacher pickers in the student and group forms.
+  async function loadStaff() {
+    try {
+      state.staff = (await api("GET", "/api/tutors")).tutors || [];
+      state.staffLoaded = true;
+    } catch (e) {
+      state.staff = [];
+    }
+  }
+
+  // Checkboxes to choose teachers. Shown only to the owner, and only once the staff list has
+  // loaded, so a failed load can never clear the teachers that are set.
+  function teacherPickerHtml(label, selected, help) {
+    if (!owner || !state.staffLoaded) return "";
+    const chosen = Array.isArray(selected) ? selected : [];
+    // Co-tutors are listed too, so their students can be assigned before they become
+    // teachers (PLAN section 12, step 12b).
+    const teachers = state.staff.filter((t) => !t.self || chosen.indexOf(t.uid) !== -1);
+    if (!teachers.length) return "";
+    return '<div class="field" data-teacher-picker><label>' + esc(label) + '</label><div class="member-pick">' +
+      teachers.map((t) => '<label class="check"><input type="checkbox" data-teacher value="' + esc(t.uid) + '"' +
+        (chosen.indexOf(t.uid) !== -1 ? " checked" : "") + "> <span>" + esc(t.name || t.email) + (t.role === "tutor" ? " (owner account)" : "") + "</span></label>").join("") +
+      '</div><div class="help">' + esc(help) + "</div></div>";
+  }
+
+  function readTeacherPicker(form) {
+    if (!form.querySelector("[data-teacher-picker]")) return undefined;
+    return Array.from(form.querySelectorAll("[data-teacher]:checked")).map((el) => el.value);
   }
 
   // Groups are read through the server, like payments and settings.
@@ -495,6 +614,7 @@ export async function renderTutor(root, user, boot) {
     html += "</div>";
 
     root.innerHTML = html;
+    stripOwnerOnly(root);
     updateOfflineBar();
     restoreUi(ui);
 
@@ -536,7 +656,7 @@ export async function renderTutor(root, user, boot) {
       (expanded === undefined ? "" : ' aria-expanded="' + expanded + '"') + "><b>" + num + "</b> " + esc(label) + "</button>";
 
     let chips = "";
-    if (due.length) chips += chip("hot", "attn", 'data-key="due"', due.length, "need a package", state.attn === "due");
+    if (owner && due.length) chips += chip("hot", "attn", 'data-key="due"', due.length, "need a package", state.attn === "due");
     if (pending.length) chips += chip("hot", "tab", 'data-tab="requests"', pending.length, plural(pending.length, "request", "requests"));
     if (unpaid.length) chips += chip("warn", "tab", 'data-tab="reports"', unpaidTotal > 0 ? money(unpaidTotal) : unpaid.length, "unpaid");
     if (messages) chips += chip("", "tab", 'data-tab="requests"', messages, plural(messages, "new message", "new messages"));
@@ -580,6 +700,8 @@ export async function renderTutor(root, user, boot) {
     STUDENT_FILTERS.forEach((f) => {
       // A filter with nobody in it is left out, unless it is the one in use.
       if (f.id === "unpaid" && !state.moneyLoaded) return;
+      // Packages are the owner's job, so a teacher is not shown that filter.
+      if (f.id === "due" && !owner) return;
       if (counts[f.id] > 0 || state.studentFilter === f.id) html += chip(f.id, f.label, counts[f.id]);
     });
     return html + "</div>";
@@ -629,6 +751,9 @@ export async function renderTutor(root, user, boot) {
       }
     }
 
+    if (!state.students.length && !owner) {
+      return html + '<div class="empty"><h2>No students are assigned to you yet</h2><p>When the owner adds you as a student\'s teacher, the student appears here.</p></div>';
+    }
     if (!state.students.length) {
       return html + '<div class="empty"><h2>No students yet</h2><p>Add your first student with their package and weekly lesson times.</p>' +
         '<button class="btn primary" data-act="add-student">+ Add student</button></div>';
@@ -697,11 +822,11 @@ export async function renderTutor(root, user, boot) {
         '<div class="row-main"><div class="row-title">' + name + "</div>" +
         '<div class="row-sub">' + l.duration + " min" + (l.note ? " \u00b7 " + esc(l.note) : "") + "</div></div>" +
         statusBadge(l) +
-        '<div class="row-actions">' +
+        '<div class="row-actions">' + (!mayAct(l) ? "" :
           (isDone
             ? '<button class="btn small ghost" data-act="undo-done" data-id="' + l.id + '">Undo</button>'
             : '<button class="btn small primary" data-act="lesson-done-id" data-id="' + l.id + '">Done</button>') +
-          '<button class="btn small ghost" data-act="note-lesson" data-id="' + l.id + '">Note</button>' +
+          '<button class="btn small ghost" data-act="note-lesson" data-id="' + l.id + '">Note</button>') +
         "</div></div>";
     }).join("");
     return html + "</div>";
@@ -734,7 +859,7 @@ export async function renderTutor(root, user, boot) {
     const groupBadges = groupsOf(s.id).map((g) => '<span class="badge group">' + esc(g.name) + "</span>").join("");
     const referrer = s.referredBy ? byId(s.referredBy) : null;
     const referredBadge = referrer ? '<span class="badge accent">Referred by ' + esc(referrer.name) + "</span>" : "";
-    const account = (s.user ? '<span class="badge accent">Has account</span>' : '<span class="badge muted">No account yet</span>') + groupBadges + referredBadge;
+    const account = (s.user ? '<span class="badge accent">Has account</span>' : '<span class="badge muted">No account yet</span>') + groupBadges + referredBadge + coverBadges(s);
     const unpaid = state.payments.some((p) => p.student === s.id && !p.paid) ? '<span class="badge soon">Not paid</span>' : "";
     const noSchedule = c.perWeek <= 0 && !(Array.isArray(s.slots) && s.slots.length);
     const groupOnly = noSchedule && groupsOf(s.id).length > 0;
@@ -767,29 +892,35 @@ export async function renderTutor(root, user, boot) {
   }
 
   // A card shows three things: the action this student most likely needs, Details, and a menu
-  // with everything else. A student who needs a package gets "New package" up front; anyone else
-  // gets "Lesson done". Nothing was removed, the rest moved into the menu.
+  // with everything else. The owner sees "New package" up front for a student who needs one.
+  // A teacher sees "Lesson done" for their own students; the owner-only buttons are removed
+  // from the page anyway, so the menu is left out when it would be empty.
   function cardActionsHtml(s) {
     const btn = (act, label, cls) => '<button type="button" class="btn small ' + cls + '" data-act="' + act + '" data-id="' + esc(s.id) + '">' + label + "</button>";
-    const lessonDone = btn("lesson-done", "Lesson done", "ghost");
+    const canTeach = teachesStudent(s) || groupsOf(s.id).some((g) => teachesGroup(g.id));
+    const lessonDone = canTeach ? [btn("lesson-done", "Lesson done", "ghost")] : [];
     const newPackage = btn("package", "New package", "ghost");
     const adjust = btn("adjust", "Adjust", "ghost");
     const edit = btn("edit-student", "Edit", "ghost");
-    let main;
+    const archive = btn("archive-student", "Archive", "ghost");
+    let main = "";
     let rest;
     if (s.archived) {
       main = btn("restore-student", "Restore", "primary");
-      rest = [newPackage, lessonDone, adjust, edit];
-    } else if (needsPackage(s)) {
+      rest = lessonDone.concat([newPackage, adjust, edit]);
+    } else if (owner && needsPackage(s)) {
       main = btn("package", "New package", "primary");
-      rest = [lessonDone, adjust, edit, btn("archive-student", "Archive", "ghost")];
-    } else {
+      rest = lessonDone.concat([adjust, edit, archive]);
+    } else if (canTeach) {
       main = btn("lesson-done", "Lesson done", "primary");
-      rest = [newPackage, adjust, edit, btn("archive-student", "Archive", "ghost")];
+      rest = [newPackage, adjust, edit, archive];
+    } else {
+      rest = [newPackage, adjust, edit, archive];
     }
-    return main + btn("details", "Details", "") +
-      '<details class="cardmenu"><summary class="btn small ghost" aria-label="More actions for ' + esc(s.name) + '">\u22ef</summary>' +
-      '<div class="cardmenu-list">' + rest.join("") + "</div></details>";
+    if (!owner) rest = [];
+    return main + btn("details", "Details", "") + (rest.length
+      ? '<details class="cardmenu"><summary class="btn small ghost" aria-label="More actions for ' + esc(s.name) + '">\u22ef</summary>' +
+        '<div class="cardmenu-list">' + rest.join("") + "</div></details>" : "");
   }
 
   function statusBadge(lesson) {
@@ -818,18 +949,19 @@ export async function renderTutor(root, user, boot) {
     const s = studentOf(lesson);
     const past = start && start.getTime() < Date.now();
     const canAct = lesson.status === "scheduled";
+    const mine = mayAct(lesson);
     return '<div class="row' + (past ? " past" : "") + (lesson.status === "done" ? " done" : "") + '">' +
       '<div class="time">' + esc(fmtTime(start)) + "</div>" +
       '<div class="row-main"><div class="row-title">' + esc(s ? s.name : "Unknown student") + "</div>" +
         '<div class="row-sub">' + lesson.duration + " min" + (lesson.note ? " · " + esc(lesson.note) : "") + "</div></div>" +
       statusBadge(lesson) + requestBadge(lesson) + countedBadge(lesson) +
-      '<div class="row-actions">' +
+      '<div class="row-actions">' + (!mine ? "" :
         (canAct ? '<button class="btn small primary" data-act="lesson-done-id" data-id="' + lesson.id + '">Done</button>' : "") +
         (lesson.status === "done" ? '<button class="btn small ghost" data-act="undo-done" data-id="' + lesson.id + '">Undo</button>' : "") +
         (lesson.status === "cancelled" ? '<button class="btn small ghost" data-act="restore-lesson" data-id="' + lesson.id + '">Restore</button>' : "") +
         '<button class="btn small ghost" data-act="edit-lesson" data-id="' + lesson.id + '">Edit</button>' +
         (canAct ? '<button class="btn small ghost" data-act="cancel-lesson" data-id="' + lesson.id + '">Cancel</button>' : "") +
-        '<button class="btn small ghost" data-act="delete-lesson" data-id="' + lesson.id + '">Delete</button>' +
+        '<button class="btn small ghost" data-act="delete-lesson" data-id="' + lesson.id + '">Delete</button>') +
       "</div></div>";
   }
 
@@ -842,6 +974,7 @@ export async function renderTutor(root, user, boot) {
       : "";
     const badge = isDone ? '<span class="badge ok">Done</span>' : isCancelled ? '<span class="badge muted">Cancelled</span>' : "";
     let actions = "";
+    if (!mayAct(lesson)) return '<div class="member-line' + (isDone ? " done" : "") + '"><span class="member-name">' + esc(s ? s.name : "Unknown student") + "</span>" + badge + notice + "</div>";
     if (lesson.status === "scheduled") {
       actions += '<button class="btn small primary" data-act="lesson-done-id" data-id="' + lesson.id + '">Done</button>';
       actions += '<button class="btn small ghost" data-act="cancel-lesson" data-id="' + lesson.id + '">Cancel</button>';
@@ -871,6 +1004,7 @@ export async function renderTutor(root, user, boot) {
     actions += '<button class="btn small ghost" data-act="group-note"' + attr + ">Note</button>";
     if (scheduled) actions += '<button class="btn small ghost" data-act="group-cancel"' + attr + ">Cancel lesson</button>";
     actions += '<button class="btn small ghost" data-act="group-delete"' + attr + ">Delete</button>";
+    if (!teachesGroup(item.group)) actions = "";
     return '<div class="row group-row' + (past ? " past" : "") + '">' +
       '<div class="time">' + esc(fmtTime(start)) + "</div>" +
       '<div class="row-main"><div class="row-title">' + esc(item.groupName) +
@@ -921,7 +1055,7 @@ export async function renderTutor(root, user, boot) {
         '<div class="card-tags"><span class="badge accent">' + members.length + (g.maxSize ? " / " + g.maxSize : "") + " " + plural(members.length, "student", "students") + "</span>" +
         (g.paused ? '<span class="badge paused">Paused</span>' : "") +
         (g.archived ? '<span class="badge muted">Archived</span>' : "") + "</div></div>" +
-        '<div class="card-badges">' + (g.callUrl ? '<span class="badge ok">Call link set</span>' : '<span class="badge muted">No call link</span>') + "</div></div>" +
+        '<div class="card-badges">' + (g.callUrl ? '<span class="badge ok">Call link set</span>' : '<span class="badge muted">No call link</span>') + coverBadges(g) + "</div></div>" +
       nextHtml +
       '<p class="pkg-line"><span><b>' + esc(slotText(g.slots)) + "</b></span></p>" +
       memberHtml +
@@ -929,7 +1063,7 @@ export async function renderTutor(root, user, boot) {
       '<div class="card-actions">' +
         '<button class="btn small primary" data-act="group-details" data-id="' + g.id + '">Details</button>' +
         '<button class="btn small" data-act="group-package" data-id="' + g.id + '">New package</button>' +
-        '<button class="btn small" data-act="group-links" data-id="' + g.id + '">Link and materials</button>' +
+        (teachesGroup(g.id) ? '<button class="btn small" data-act="group-links" data-id="' + g.id + '">Link and materials</button>' : "") +
         '<button class="btn small ghost" data-act="group-edit" data-id="' + g.id + '">Edit</button>' +
         (g.archived
           ? '<button class="btn small ghost" data-act="restore-group" data-id="' + g.id + '">Restore</button>'
@@ -1136,7 +1270,7 @@ export async function renderTutor(root, user, boot) {
       const sub = l.group
         ? esc(dayLabel(when)) + " · " + members + " " + plural(members, "student", "students")
         : esc(dayLabel(when)) + (l.note ? " · " + esc(l.note) : "");
-      const actions = l.group
+      const actions = !mayAct(l) ? "" : l.group
         ? '<button class="btn small primary" data-act="group-done" data-group="' + esc(l.group) + '" data-start="' + esc(l.start) + '">Done for all</button>'
         : '<button class="btn small primary" data-act="lesson-done-id" data-id="' + esc(l.id) + '">Done</button>' +
           '<button class="btn small ghost" data-act="cancel-lesson" data-id="' + esc(l.id) + '">Cancel</button>';
@@ -1288,9 +1422,12 @@ export async function renderTutor(root, user, boot) {
     const anyPrice = state.payments.some((p) => Number(p.amount) > 0);
 
     // The tab is called Money, so it opens with what is owed, then the month's report, then every payment.
-    let html = '<div class="section-head"><h2>Money to collect</h2><div class="btn-row">' +
-      '<button class="btn" data-act="export" data-kind="payments">Download payments</button></div></div>';
-    html += moneyToCollectHtml();
+    let html = "";
+    if (owner) {
+      html += '<div class="section-head"><h2>Money to collect</h2><div class="btn-row">' +
+        '<button class="btn" data-act="export" data-kind="payments">Download payments</button></div></div>';
+      html += moneyToCollectHtml();
+    }
 
     html += '<div class="section-head" style="margin-top:24px"><h2>Monthly report</h2><div class="btn-row">' +
       '<button class="btn" data-act="export" data-kind="lessons">Download lessons</button>' +
@@ -1303,18 +1440,18 @@ export async function renderTutor(root, user, boot) {
     html += '<div class="stats">' +
       stat(totalDone, plural(totalDone, "Lesson taught", "Lessons taught"), "") +
       stat(totalCancelled, plural(totalCancelled, "Lesson cancelled", "Lessons cancelled"), "") +
-      stat(state.moneyLoaded ? (anyPrice ? money(income) : "No prices yet") : "…", "Paid in " + esc(monthLabel(month)), "") +
-      stat(state.moneyLoaded ? (anyPrice ? money(unpaidTotal) : (unpaid.length ? "No prices yet" : "All paid")) : "…", plural(unpaid.length, "Package not paid", "Packages not paid"), unpaid.length ? "warn" : "") +
+      (!owner ? "" : stat(state.moneyLoaded ? (anyPrice ? money(income) : "No prices yet") : "…", "Paid in " + esc(monthLabel(month)), "") +
+      stat(state.moneyLoaded ? (anyPrice ? money(unpaidTotal) : (unpaid.length ? "No prices yet" : "All paid")) : "…", plural(unpaid.length, "Package not paid", "Packages not paid"), unpaid.length ? "warn" : "")) +
       "</div>";
 
-    html += '<div class="section-title">Lessons in ' + esc(monthLabel(month)) + "</div>";
+    html += '<div class="section-head" style="margin-top:8px"><h2>Lessons in ' + esc(monthLabel(month)) + "</h2></div>";
     html += rows.length
       ? '<div class="panel"><table class="log"><thead><tr><th>Student</th><th>Group</th><th class="num">Taught</th><th class="num">Cancelled</th><th class="num">Missed</th><th class="num">Still scheduled</th></tr></thead><tbody>' +
         rows.map((r) => "<tr><td>" + esc(r.name) + "</td><td>" + esc(r.groups) + '</td><td class="num">' + r.done + '</td><td class="num">' + r.cancelled + '</td><td class="num">' + r.missed + '</td><td class="num">' + r.scheduled + "</td></tr>").join("") +
         "</tbody></table></div>"
       : '<div class="empty"><p>No lessons in this month.</p></div>';
 
-    html += '<div class="section-head" style="margin-top:24px"><h2>Payments</h2></div>' + paymentsHtml("");
+    if (owner) html += '<div class="section-head" style="margin-top:20px"><h2>Payments</h2></div>' + paymentsHtml("");
     return html;
   }
 
@@ -1388,6 +1525,7 @@ export async function renderTutor(root, user, boot) {
 
   // The Inbox: what is waiting for an answer. Lesson requests first, because they need a decision.
   function requestsTab(pending) {
+    const messages = state.notifications.filter((n) => n.type === "message");
     let html = '<div class="section-head"><h2>Lesson requests</h2></div>';
     if (!pending.length) {
       html += '<div class="empty"><h2>No open requests</h2><p>When a student asks to move or cancel a lesson, it appears here for you to approve.</p></div>';
@@ -1398,14 +1536,13 @@ export async function renderTutor(root, user, boot) {
         return '<div class="row"><div class="row-main"><div class="row-title">' + esc(s ? s.name : "Student") + "</div>" +
           '<div class="row-sub">Currently ' + esc(fmtDateTime(lesson.start)) + " \u00b7 " + esc(what) +
           (lesson.requestNote ? " \u00b7 \u201c" + esc(lesson.requestNote) + "\u201d" : "") + "</div></div>" +
-          '<div class="row-actions">' +
+          '<div class="row-actions">' + (!mayAct(lesson) ? '<span class="badge muted">For their teacher</span>' :
             '<button class="btn small primary" data-act="approve" data-id="' + lesson.id + '">Approve</button>' +
-            '<button class="btn small ghost" data-act="decline" data-id="' + lesson.id + '">Decline</button>' +
+            '<button class="btn small ghost" data-act="decline" data-id="' + lesson.id + '">Decline</button>') +
           "</div></div>";
       }).join("") + "</div>";
     }
 
-    const messages = state.notifications.filter((n) => n.type === "message");
     html += '<div class="section-head" style="margin-top:20px"><h2>Messages from students</h2></div>';
     if (!messages.length) {
       return html + '<div class="empty"><p>No messages yet. A student can write to you from their own page.</p></div>';
@@ -1413,12 +1550,13 @@ export async function renderTutor(root, user, boot) {
     return html + '<div class="panel">' + messages.slice(0, 20).map((n) => {
       const meta = n.meta || {};
       const fresh = !n.read;
+      const mayReply = meta.studentId && teachesStudent(byId(meta.studentId));
       return '<div class="row' + (fresh ? " unread" : "") + '"><div class="row-main"><div class="row-title">' + esc(n.title) +
           (fresh ? ' <span class="badge accent">New</span>' : "") + "</div>" +
         (n.body ? '<div class="row-sub">' + esc(n.body) + "</div>" : "") +
         '<div class="row-sub">' + esc(fmtRelative(n.created)) + "</div></div>" +
         '<div class="row-actions">' +
-          (meta.studentId ? '<button class="btn small primary" data-act="reply-message" data-id="' + esc(meta.studentId) + '" data-notif="' + esc(n.id) + '">Reply</button>' : "") +
+          (mayReply ? '<button class="btn small primary" data-act="reply-message" data-id="' + esc(meta.studentId) + '" data-notif="' + esc(n.id) + '">Reply</button>' : "") +
           (fresh ? '<button class="btn small ghost" data-act="mark-read" data-notif="' + esc(n.id) + '">Mark read</button>' : "") +
         "</div></div>";
     }).join("") + "</div>";
@@ -1478,7 +1616,8 @@ export async function renderTutor(root, user, boot) {
           '<div class="field"><label for="fPaid">Payment</label><select id="fPaid"><option value="0">Not paid yet</option><option value="1">Already paid</option></select></div>' +
         "</div>") +
       '<div class="field"><label for="fNote">Notes</label><textarea id="fNote" maxlength="300">' + esc(s.note || "") + "</textarea></div>" +
-      '<label class="check"><input type="checkbox" id="fPaused"' + (s.paused ? " checked" : "") + "> <span>Paused — no new lessons are booked, and the student is told their lessons are on hold</span></label>";
+      '<label class="check"><input type="checkbox" id="fPaused"' + (s.paused ? " checked" : "") + "> <span>Paused — no new lessons are booked, and the student is told their lessons are on hold</span></label>" +
+      teacherPickerHtml("Teachers", s.teachers, "A teacher sees only the students they are chosen for. With nobody chosen, only you teach this student.");
 
     const modal = openModal({
       title: student ? "Edit " + student.name : "Add student",
@@ -1507,6 +1646,26 @@ export async function renderTutor(root, user, boot) {
           paused: form.querySelector("#fPaused").checked,
           slots: slots
         };
+        const teachers = readTeacherPicker(form);
+        if (teachers !== undefined) payload.teachers = teachers;
+        if (student) {
+          // The counts as they were when the form opened. If the tutor did not change
+          // them, the server keeps the stored counts, so a lesson marked done while
+          // the form was open is not undone by saving.
+          payload.remainingBefore = Number(s.remaining);
+          payload.boughtBefore = Number(s.bought);
+          // Only what the tutor changed is sent. The server keeps every field that is
+          // left out, so two tutors editing different fields of the same student at
+          // the same time do not undo each other's change.
+          const text = (v) => String(v == null ? "" : v).trim();
+          ["name", "note", "phone"].forEach((k) => { if (text(payload[k]) === text(s[k])) delete payload[k]; });
+          // The server stores the email in lower case.
+          if (text(payload.inviteEmail).toLowerCase() === text(s.inviteEmail).toLowerCase()) delete payload.inviteEmail;
+          ["perWeek", "threshold"].forEach((k) => { if (Number(payload[k]) === Number(s[k] || 0)) delete payload[k]; });
+          if (!!payload.paused === !!s.paused) delete payload.paused;
+          const slotKey = (list) => JSON.stringify((list || []).map((x) => ({ day: Number(x.day), time: x.time, duration: Number(x.duration) || 60 })));
+          if (slotKey(payload.slots) === slotKey(s.slots)) delete payload.slots;
+        }
         if (!student) {
           payload.amount = form.querySelector("#fPrice").value;
           payload.paid = form.querySelector("#fPaid").value === "1";
@@ -1668,11 +1827,11 @@ export async function renderTutor(root, user, boot) {
     }
     const accountHtml = s.user
       ? '<p class="hint">This student has an account and can see their lessons.</p>' +
-        '<div class="btn-row"><button type="button" class="btn small" data-message>Send a message</button>' +
+        '<div class="btn-row">' + (teachesStudent(s) ? '<button type="button" class="btn small" data-message>Send a message</button>' : "") +
         '<button type="button" class="btn small ghost" data-reset-password>Reset password</button></div>'
-      : '<p class="hint">No account yet. Create an invite link and send it to the student.</p>' +
+      : '<p class="hint">No account yet.' + (owner ? " Create an invite link and send it to the student." : "") + "</p>" +
         '<button type="button" class="btn small" data-invite>Create invite link</button>' +
-        '<div id="inviteBox" hidden><div class="share"><input id="inviteUrl" readonly><button type="button" class="btn small" data-copy>Copy</button></div></div>';
+        '<div id="inviteBox" hidden data-owner-only><div class="share"><input id="inviteUrl" readonly><button type="button" class="btn small" data-copy>Copy</button></div></div>';
 
     const body =
       '<div style="margin-bottom:12px">' + (s.paused ? '<span class="badge paused">Paused</span>' : '<span class="badge ' + c.status + '">' + LABEL[c.status] + "</span>") +
@@ -1703,7 +1862,8 @@ export async function renderTutor(root, user, boot) {
         metric(s.inviteEmail || "—", "invite email") +
       "</div>" +
       '<div class="section-title">Student account</div>' + accountHtml +
-      '<div class="section-title">Referrals</div>' + referralsHtml(s.id) +
+      (owner ? '<div class="section-title">Referrals</div>' + referralsHtml(s.id) : "") +
+      (owner ? '<div class="section-title">Cover</div>' + coverHtml(s) : "") +
       '<div class="section-title">Package history</div>' +
       (history.length
         ? '<div class="log-wrap"><table class="log"><thead><tr><th>Date</th><th>Change</th><th>Note</th><th class="num">Left</th></tr></thead><tbody>' +
@@ -1715,8 +1875,9 @@ export async function renderTutor(root, user, boot) {
           }).join("") + "</tbody></table></div>"
         : '<p class="hint">No history yet.</p>') +
       '<div class="section-title">Links and materials</div>' + personalLinksHtml(s) +
-      '<div class="section-title" style="margin-top:20px">Payments</div><div data-pay-box="' + s.id + '">' + paymentsHtml(s.id) + "</div>" +
-      '<div class="btn-row" style="margin-top:10px"><button type="button" class="btn small" data-act="record-payment" data-id="' + s.id + '">Record a payment</button></div>';
+      (!owner ? "" :
+        '<div class="section-title" style="margin-top:20px">Payments</div><div data-pay-box="' + s.id + '">' + paymentsHtml(s.id) + "</div>" +
+        '<div class="btn-row" style="margin-top:10px"><button type="button" class="btn small" data-act="record-payment" data-id="' + s.id + '">Record a payment</button></div>');
 
     const modal = openModal({
       title: s.name,
@@ -1741,6 +1902,31 @@ export async function renderTutor(root, user, boot) {
           toast("Student deleted");
           modal.close();
           load();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      } else if (e.target.closest("[data-cover-add]")) {
+        const who = modal.form.querySelector("#coverWho").value;
+        const day = modal.form.querySelector("#coverUntil").value;
+        const p = day.split("-").map(Number);
+        const until = new Date(p[0], p[1] - 1, p[2], 23, 59, 0, 0);
+        if (!day || isNaN(until.getTime())) return toast("Choose the last day of the cover.", "error");
+        try {
+          await saveCover(s, activeCoverOf(s).concat([{ uid: who, until: until.toISOString() }]));
+          toast(staffName(who) + " now covers " + s.name);
+          modal.close();
+          openDetails(s.id);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      } else if (e.target.closest("[data-cover-remove]")) {
+        const uid = e.target.closest("[data-cover-remove]").getAttribute("data-cover-remove");
+        if (!confirmAction("End " + staffName(uid) + "'s cover of " + s.name + " now? They stop seeing " + s.name + " straight away.")) return;
+        try {
+          await saveCover(s, activeCoverOf(s).filter((c) => c.uid !== uid));
+          toast("Cover ended");
+          modal.close();
+          openDetails(s.id);
         } catch (err) {
           toast(err.message, "error");
         }
@@ -1848,8 +2034,9 @@ export async function renderTutor(root, user, boot) {
   }
 
   function openBulkLessonForm() {
-    if (!state.students.length) return toast("Add a student first", "error");
-    const options = state.students.map((s) => '<option value="' + s.id + '">' + esc(s.name) + "</option>").join("");
+    const mine = state.students.filter((s) => teachesStudent(s));
+    if (!mine.length) return toast(owner ? "Add a student first" : "You have no students of your own to add lessons for", "error");
+    const options = mine.map((s) => '<option value="' + s.id + '">' + esc(s.name) + "</option>").join("");
     const today = toLocalInput(new Date()).slice(0, 10);
     const rowHtml = () =>
       '<div class="bulk-row">' +
@@ -1917,7 +2104,7 @@ export async function renderTutor(root, user, boot) {
       start = new Date(p[0], p[1] - 1, p[2], 17, 0, 0, 0);
     }
     const current = editing ? studentOf(lesson) : null;
-    const options = state.students.map((s) =>
+    const options = state.students.filter((s) => (current && current.id === s.id) || teachesStudent(s)).map((s) =>
       '<option value="' + s.id + '"' + (current && current.id === s.id ? " selected" : "") + ">" + esc(s.name) + "</option>"
     ).join("");
     const body =
@@ -1932,9 +2119,9 @@ export async function renderTutor(root, user, boot) {
       "</div>" +
       '<div class="field"><label for="lNote">Note</label><textarea id="lNote" maxlength="300">' + esc(editing ? lesson.note || "" : "") + "</textarea></div>" +
       (editing
-        ? '<label class="check"><input type="checkbox" id="lCounted"' + (lesson.alreadyCounted ? " checked" : "") + "> <span>Already counted in the package</span></label>"
-        : '<label class="check"><input type="checkbox" id="lCounted"> <span>Already counted in the package</span></label>' +
-          '<p class="hint">Tick it when the lesson was taken off the package before you set the student up. Marking it done then keeps the lesson count as it is.</p>');
+        ? '<label class="check" data-owner-only><input type="checkbox" id="lCounted"' + (lesson.alreadyCounted ? " checked" : "") + "> <span>Already counted in the package</span></label>"
+        : '<label class="check" data-owner-only><input type="checkbox" id="lCounted"> <span>Already counted in the package</span></label>' +
+          '<p class="hint" data-owner-only>Tick it when the lesson was taken off the package before you set the student up. Marking it done then keeps the lesson count as it is.</p>');
 
     const modal = openModal({
       title: editing ? "Edit lesson" : "Add lesson",
@@ -1951,12 +2138,12 @@ export async function renderTutor(root, user, boot) {
         };
         if (editing) {
           payload.status = form.querySelector("#lStatus").value;
-          payload.alreadyCounted = !!form.querySelector("#lCounted") && form.querySelector("#lCounted").checked;
+          if (form.querySelector("#lCounted")) payload.alreadyCounted = form.querySelector("#lCounted").checked;
           await api("PATCH", "/api/lessons/" + lesson.id, payload);
           toast("Lesson updated");
         } else {
           payload.studentId = form.querySelector("#lStudent").value;
-          payload.alreadyCounted = !!form.querySelector("#lCounted") && form.querySelector("#lCounted").checked;
+          if (form.querySelector("#lCounted")) payload.alreadyCounted = form.querySelector("#lCounted").checked;
           const res = await sendWithClash((allowClash) => api("POST", "/api/lessons", Object.assign({ allowClash: allowClash }, payload)));
           if (!res) return;
           toast("Lesson added");
@@ -1984,8 +2171,158 @@ export async function renderTutor(root, user, boot) {
   }
 
   // Links and materials for a student who is not in a group.
+  /* ---------- cover (PLAN section 11) ---------- */
+
+  function staffName(uid) {
+    const t = state.staff.find((x) => x.uid === uid);
+    return t ? (t.name || t.email) : "a teacher";
+  }
+
+  function coverBadges(s) {
+    return activeCoverOf(s).map((c) => {
+      const label = c.uid === user.uid ? "You cover" : "Cover: " + staffName(c.uid);
+      return '<span class="badge soon">' + esc(label + " until " + fmtDate(coverUntil(c))) + "</span>";
+    }).join("");
+  }
+
+  // The Cover section of a student's or a group's Details (owner only). `intro` is shown when
+  // nobody is covering.
+  function coverHtml(s, intro) {
+    const active = activeCoverOf(s);
+    const own = Array.isArray(s.teachers) ? s.teachers : [];
+    const candidates = state.staff.filter((t) => !t.self && own.indexOf(t.uid) === -1 && !active.some((c) => c.uid === t.uid));
+    const day = (d) => toLocalInput(d).slice(0, 10);
+    let html = '<div class="panel" style="padding:14px">';
+    html += active.length
+      ? active.map((c) => '<div class="row"><div class="row-main"><div class="row-title">' + esc(staffName(c.uid)) + "</div>" +
+          '<div class="row-sub">until ' + esc(fmtDate(coverUntil(c))) + "</div></div>" +
+          '<div class="row-actions"><button type="button" class="btn small ghost" data-cover-remove="' + esc(c.uid) + '">End now</button></div></div>').join("")
+      : '<p class="hint">' + esc(intro || "Nobody is covering. A cover teacher sees this student and runs their individual lessons until the date you choose; group lessons stay with the group's teachers and cover.") + "</p>";
+    if (!state.staffLoaded) return html + '<p class="hint">Staff list not loaded. Close and open this again.</p></div>';
+    if (!candidates.length) return html + '<p class="hint">No other staff account to choose. Add a teacher in Settings first.</p></div>';
+    html += '<div class="row2" style="margin-top:10px"><div class="field"><label for="coverWho">Who covers</label><select id="coverWho">' +
+        candidates.map((t) => '<option value="' + esc(t.uid) + '">' + esc(t.name || t.email) + (t.role === "tutor" ? " (owner account)" : "") + "</option>").join("") + "</select></div>" +
+      '<div class="field"><label for="coverUntil">Until (end of that day)</label><input id="coverUntil" type="date" min="' + day(new Date()) + '" max="' + day(new Date(Date.now() + 89 * 86400000)) + '" value="' + day(new Date(Date.now() + 6 * 86400000)) + '"></div></div>' +
+      '<button type="button" class="btn small primary" data-cover-add>Add cover</button>';
+    return html + "</div>";
+  }
+
+  // Cover for all of one teacher's own students at once, for example while they are away.
+  function openCoverAll(absentUid) {
+    const absent = state.staff.find((t) => t.uid === absentUid);
+    if (!absent) return toast("That account no longer exists", "error");
+    const theirs = state.students.filter((s) => !s.archived && Array.isArray(s.teachers) && s.teachers.indexOf(absentUid) !== -1);
+    const theirGroups = state.groups.filter((g) => !g.archived && Array.isArray(g.teachers) && g.teachers.indexOf(absentUid) !== -1);
+    const others = state.staff.filter((t) => !t.self && t.uid !== absentUid);
+    // Who is covering some of these students now, and until when (latest end).
+    const current = {};
+    // Also cover made for this absence on students and groups they no longer teach, or that
+    // were archived since, so it can still be ended here.
+    const leftOver = state.students.concat(state.groups).filter((x) => theirs.indexOf(x) === -1 && theirGroups.indexOf(x) === -1 &&
+      activeCoverOf(x).some((c) => c.for === absentUid));
+    theirs.concat(theirGroups).forEach((x) => activeCoverOf(x).forEach((c) => {
+      const d = coverUntil(c);
+      if (!current[c.uid]) current[c.uid] = { until: d, count: 0 };
+      if (current[c.uid].until < d) current[c.uid].until = d;
+      current[c.uid].count += 1;
+    }));
+    leftOver.forEach((x) => activeCoverOf(x).filter((c) => c.for === absentUid).forEach((c) => {
+      const d = coverUntil(c);
+      if (!current[c.uid]) current[c.uid] = { until: d, count: 0 };
+      if (current[c.uid].until < d) current[c.uid].until = d;
+      current[c.uid].count += 1;
+    }));
+    const what = (n, g) => {
+      const parts = [];
+      if (n) parts.push(n + " " + plural(n, "student", "students"));
+      if (g) parts.push(g + " " + plural(g, "group", "groups"));
+      return parts.join(" and ");
+    };
+    const day = (d) => toLocalInput(d).slice(0, 10);
+    const who = absent.name || absent.email;
+    let body = '<p class="hint">' + esc(who) + " teaches " + theirs.length + " " + plural(theirs.length, "student", "students") + " of their own" +
+      (theirs.length ? ": " + esc(theirs.map((s) => s.name).join(", ")) : "") + ".</p>";
+    if (theirGroups.length) {
+      body += '<p class="hint">' + esc(who) + " teaches " + theirGroups.length + " " + plural(theirGroups.length, "group", "groups") + ": " +
+        esc(theirGroups.map((g) => g.name).join(", ")) + ". The cover teacher runs these groups' lessons too.</p>";
+    }
+    if (leftOver.length) {
+      body += '<p class="hint">Cover still running from ' + esc(who) + "'s absence on students and groups not listed above: " +
+        esc(leftOver.map((x) => (x.name || "") + (x.archived ? " (archived)" : "")).join(", ")) + ".</p>";
+    }
+    const coverIds = Object.keys(current);
+    if (coverIds.length) {
+      body += '<div class="section-title">Covering now</div><div class="panel" style="margin-bottom:12px">' + coverIds.map((uid) =>
+        '<div class="row"><div class="row-main"><div class="row-title">' + esc(staffName(uid)) + "</div>" +
+        '<div class="row-sub">' + current[uid].count + " covered · until " + esc(fmtDate(current[uid].until)) + "</div></div>" +
+        '<div class="row-actions"><button type="button" class="btn small ghost" data-cover-end="' + esc(uid) + '">End now</button></div></div>').join("") + "</div>";
+    }
+    const total = theirs.length + theirGroups.length;
+    if (total && others.length) {
+      body += '<div class="row2"><div class="field"><label for="caWho">Who covers</label><select id="caWho">' +
+          others.map((t) => '<option value="' + esc(t.uid) + '">' + esc(t.name || t.email) + (t.role === "tutor" ? " (owner account)" : "") + "</option>").join("") + "</select></div>" +
+        '<div class="field"><label for="caUntil">Until (end of that day)</label><input id="caUntil" type="date" min="' + day(new Date()) + '" max="' + day(new Date(Date.now() + 89 * 86400000)) + '" value="' + day(new Date(Date.now() + 6 * 86400000)) + '"></div></div>' +
+        '<button type="button" class="btn small primary" data-cover-all>' + (total === 1 ? "Cover " + what(theirs.length, theirGroups.length) : "Cover all " + what(theirs.length, theirGroups.length)) + "</button>";
+    } else if (!others.length) {
+      body += '<p class="hint">There is no other staff account to cover. Add a teacher first.</p>';
+    }
+
+    const modal = openModal({ title: "Cover for " + who, body: body, cancelLabel: "Close", wide: true });
+    modal.dialog.addEventListener("click", async (e) => {
+      const all = e.target.closest("[data-cover-all]");
+      const stop = e.target.closest("[data-cover-end]");
+      if (!all && !stop) return;
+      try {
+        let payload;
+        if (all) {
+          const v = modal.form.querySelector("#caUntil").value;
+          const p = v.split("-").map(Number);
+          const until = new Date(p[0], p[1] - 1, p[2], 23, 59, 0, 0);
+          if (!v || isNaN(until.getTime())) return toast("Choose the last day of the cover.", "error");
+          payload = { by: modal.form.querySelector("#caWho").value, until: until.toISOString() };
+        } else {
+          const uid = stop.getAttribute("data-cover-end");
+          if (!confirmAction("End " + staffName(uid) + "'s cover of " + who + "'s students and groups now?")) return;
+          payload = { by: uid, end: true };
+        }
+        (all || stop).disabled = true;
+        const res = await api("POST", "/api/tutors/" + absentUid + "/cover", payload);
+        const done = what((res.changed || []).length, (res.groups || []).length) || "nothing new";
+        const skipped = (res.skipped || []).map((x) => x.name + " (" + x.reason + ")");
+        toast(all
+          ? staffName(payload.by) + " now covers " + done + (skipped.length ? ". Skipped: " + skipped.join(", ") : "")
+          : "Cover ended for " + done);
+        modal.close();
+        loadGroups();
+      } catch (err) {
+        toast(err.message, "error");
+        if (all) all.disabled = false;
+        if (stop) stop.disabled = false;
+      }
+    });
+  }
+
+  // Sends the whole list; the server replaces the old one and updates who can see the student.
+  async function saveCover(s, list, kind) {
+    const res = await api("POST", "/api/" + (kind || "students") + "/" + s.id + "/cover", {
+      cover: list.map((c) => ({ uid: c.uid, until: coverUntil(c).toISOString() }))
+    });
+    s.cover = res.cover || [];
+  }
+
   function personalLinksHtml(s) {
     const list = Array.isArray(s.materials) ? s.materials : [];
+    // A teacher who sees this student only through a group reads these, but may not change them.
+    if (!teachesStudent(s)) {
+      return '<div class="panel" style="padding:14px">' +
+        '<p class="row-sub">Video call link: ' + (s.callUrl ? '<a href="' + esc(s.callUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(s.callUrl) + "</a>" : "none") + "</p>" +
+        '<div class="section-title" style="margin-top:10px">Materials</div>' +
+        (list.length
+          ? list.map((m) => '<div class="row"><div class="row-main"><div class="row-title">' + esc(m.title || m.url) + "</div>" +
+              '<div class="row-sub"><a href="' + esc(m.url) + '" target="_blank" rel="noopener noreferrer">' + esc(m.url) + "</a></div></div></div>").join("")
+          : '<p class="hint">No materials yet.</p>') +
+        '<p class="hint">Only this student\'s own teachers change these.</p></div>';
+    }
     let html = '<div class="panel" style="padding:14px">' +
       '<div class="field" style="margin-bottom:6px"><label for="sCall">Video call link (optional)</label>' +
       '<div class="row2"><input id="sCall" type="url" placeholder="https://meet.google.com/..." value="' + esc(s.callUrl || "") + '" style="min-width:0">' +
@@ -2064,22 +2401,29 @@ export async function renderTutor(root, user, boot) {
       '<div class="section-title">Money</div>' +
       field("setCurrency", "Currency shown next to prices", "text", state.currency, 'maxlength="8"') +
       '<div class="btn-row" style="margin-bottom:4px"><button type="button" class="btn small" data-save-currency>Save currency</button></div>' +
-      '<div class="section-title">Tutor accounts</div>' +
-      '<p class="hint" style="margin-bottom:10px">Every tutor sees the same students and lessons and gets the same notifications.</p>' +
+      '<div class="section-title">Staff accounts</div>' +
+      '<p class="hint" style="margin-bottom:10px">Each teacher sees only their own students. Choose a student\'s teachers in the student form, and a group\'s teacher in the group form.</p>' +
       '<div class="panel" style="margin-bottom:12px">' +
         tutors.map((t) => '<div class="row"><div class="row-main"><div class="row-title">' + esc(t.name) + (t.self ? " (you)" : "") + "</div>" +
-          '<div class="row-sub">' + esc(t.email) + "</div></div>" +
-          (t.self ? "" : '<button type="button" class="btn small danger" data-remove-tutor="' + esc(t.uid) + '">Remove</button>') + "</div>").join("") +
+          '<div class="row-sub">' + esc(t.email) + (t.role === "teacher" ? " · teacher" : " · owner") + "</div></div>" +
+          (t.self ? "" : '<div class="row-actions"><button type="button" class="btn small" data-cover-teacher="' + esc(t.uid) + '">Cover…</button>' +
+            '<button type="button" class="btn small danger" data-remove-tutor="' + esc(t.uid) + '">Remove</button></div>') + "</div>").join("") +
       "</div>" +
       '<div class="row2">' + field("tName", "Name", "text", "") + field("tEmail", "Email", "email", "") + "</div>" +
       field("tPassword", "Password (8+ characters)", "password", "") +
-      '<div class="btn-row"><button type="button" class="btn small primary" data-add-tutor>Add tutor</button></div>';
+      '<div class="btn-row"><button type="button" class="btn small primary" data-add-tutor>Add teacher</button></div>';
 
     const modal = openModal({ title: "Settings", body: body, cancelLabel: "Close", wide: true });
     modal.dialog.addEventListener("click", async (e) => {
       const save = e.target.closest("[data-save-currency]");
       const add = e.target.closest("[data-add-tutor]");
       const remove = e.target.closest("[data-remove-tutor]");
+      const coverBtn = e.target.closest("[data-cover-teacher]");
+      if (coverBtn) {
+        modal.close();
+        openCoverAll(coverBtn.getAttribute("data-cover-teacher"));
+        return;
+      }
       if (save) {
         save.disabled = true;
         try {
@@ -2099,7 +2443,8 @@ export async function renderTutor(root, user, boot) {
             email: modal.form.querySelector("#tEmail").value.trim(),
             password: modal.form.querySelector("#tPassword").value
           });
-          toast("Tutor added");
+          toast("Teacher added");
+          loadStaff();
           modal.close();
           openSettings();
         } catch (err) {
@@ -2108,11 +2453,12 @@ export async function renderTutor(root, user, boot) {
         }
       } else if (remove) {
         const uid = remove.getAttribute("data-remove-tutor");
-        if (!confirmAction("Remove this tutor account? They will no longer be able to sign in.")) return;
+        if (!confirmAction("Remove this account? They will no longer be able to sign in, and they are taken off every student and group they teach.")) return;
         remove.disabled = true;
         try {
           await api("DELETE", "/api/tutors/" + uid);
-          toast("Tutor removed");
+          toast("Account removed");
+          loadStaff();
           modal.close();
           openSettings();
         } catch (err) {
@@ -2147,7 +2493,8 @@ export async function renderTutor(root, user, boot) {
             : '<p class="hint">Add a student first.</p>') +
           '</div><div class="help">You can add or remove students later.</div></div>') +
       '<div class="field"><label for="gNote">Notes</label><textarea id="gNote" maxlength="300">' + esc(g.note || "") + "</textarea></div>" +
-      (group ? '<label class="check"><input type="checkbox" id="gPaused"' + (g.paused ? " checked" : "") + "> <span>Paused — no new group lessons are created</span></label>" : "");
+      (group ? '<label class="check"><input type="checkbox" id="gPaused"' + (g.paused ? " checked" : "") + "> <span>Paused — no new group lessons are created</span></label>" : "") +
+      teacherPickerHtml("Teacher", g.teachers, "The group's teachers run its lessons and see its students. With nobody chosen, only you teach this group.");
 
     const modal = openModal({
       title: group ? "Edit " + group.name : "New group",
@@ -2169,6 +2516,8 @@ export async function renderTutor(root, user, boot) {
           slots: slots,
           maxSize: form.querySelector("#gMax").value
         };
+        const groupTeachers = readTeacherPicker(form);
+        if (groupTeachers !== undefined) payload.teachers = groupTeachers;
         if (group) {
           payload.paused = form.querySelector("#gPaused").checked;
           const before = JSON.stringify((group.slots || []).map((x) => ({ day: Number(x.day), time: x.time, duration: Number(x.duration) || 60 })));
@@ -2229,13 +2578,14 @@ export async function renderTutor(root, user, boot) {
             '<div class="row-actions"><button type="button" class="btn small ghost" data-remove-member="' + m.id + '">Remove</button></div></div>').join("") + "</div>"
         : '<p class="hint">No students in this group yet.</p>') +
       (candidates.length
-        ? '<div class="row2"><div class="field"><label for="addMember">Add a student</label><select id="addMember">' +
+        ? '<div class="row2" data-owner-only><div class="field"><label for="addMember">Add a student</label><select id="addMember">' +
           candidates.map((s) => '<option value="' + s.id + '">' + esc(s.name) + "</option>").join("") + "</select></div>" +
           '<div class="field"><label>&nbsp;</label><button type="button" class="btn small primary" data-add-member' + (full ? " disabled" : "") + ">Add to group</button></div></div>"
-        : '<p class="hint">Every student is already in this group.</p>') +
+        : '<p class="hint" data-owner-only>Every student is already in this group.</p>') +
       (full ? '<p class="hint">This group is full (' + g.maxSize + " students at most).</p>" : "") +
       (differ ? '<p class="hint">Students have different numbers of lessons left — that is normal after absences.</p>' : "") +
-      '<p class="hint" style="margin-top:12px">Removing a student takes away their future group lessons only. The lessons they have left stay with them.</p>';
+      '<p class="hint" style="margin-top:12px">Removing a student takes away their future group lessons only. The lessons they have left stay with them.</p>' +
+      (owner ? '<div class="section-title">Cover</div>' + coverHtml(g, "Nobody is covering. A cover teacher sees this group's students and runs its lessons until the date you choose.") : "");
 
     const modal = openModal({
       title: g.name,
@@ -2249,8 +2599,31 @@ export async function renderTutor(root, user, boot) {
       const add = e.target.closest("[data-add-member]");
       const remove = e.target.closest("[data-remove-member]");
       const del = e.target.closest("[data-delete-group]");
+      const coverAdd = e.target.closest("[data-cover-add]");
+      const coverEnd = e.target.closest("[data-cover-remove]");
       try {
-        if (add) {
+        if (coverAdd) {
+          const who = modal.form.querySelector("#coverWho").value;
+          const day = modal.form.querySelector("#coverUntil").value;
+          const p = day.split("-").map(Number);
+          const until = new Date(p[0], p[1] - 1, p[2], 23, 59, 0, 0);
+          if (!day || isNaN(until.getTime())) return toast("Choose the last day of the cover.", "error");
+          coverAdd.disabled = true;
+          await saveCover(g, activeCoverOf(g).concat([{ uid: who, until: until.toISOString() }]), "groups");
+          toast(staffName(who) + " now covers " + g.name);
+          await loadGroups();
+          modal.close();
+          openGroupDetails(g.id);
+        } else if (coverEnd) {
+          const uid = coverEnd.getAttribute("data-cover-remove");
+          if (!confirmAction("End " + staffName(uid) + "'s cover of " + g.name + " now? They stop running its lessons straight away.")) return;
+          coverEnd.disabled = true;
+          await saveCover(g, activeCoverOf(g).filter((c) => c.uid !== uid), "groups");
+          toast("Cover ended");
+          await loadGroups();
+          modal.close();
+          openGroupDetails(g.id);
+        } else if (add) {
           add.disabled = true;
           await api("POST", "/api/groups/" + g.id + "/members", { studentId: modal.form.querySelector("#addMember").value });
           toast("Student added");
@@ -2281,6 +2654,8 @@ export async function renderTutor(root, user, boot) {
         if (add) add.disabled = false;
         if (remove) remove.disabled = false;
         if (del) del.disabled = false;
+        if (coverAdd) coverAdd.disabled = false;
+        if (coverEnd) coverEnd.disabled = false;
       }
     });
   }
@@ -2296,7 +2671,7 @@ export async function renderTutor(root, user, boot) {
     }
     const body =
       '<div class="section-title">Video call link</div>' +
-      field("gCall", "Link", "text", g.callUrl || "", 'placeholder="https://zoom.us/j/..."') +
+      field("gCall", "Link", "text", g.callUrl || "", 'placeholder="https://zoom.us/j/..."' + (owner ? "" : " readonly")) +
       '<div class="btn-row" style="margin-bottom:6px"><button type="button" class="btn small" data-save-call>Save link</button>' +
         (g.callUrl ? '<a class="btn small ghost" href="' + esc(g.callUrl) + '" target="_blank" rel="noopener noreferrer">Open the call</a>' : "") + "</div>" +
       '<div class="help" style="margin-bottom:6px">Students see a Join button in their app. Everyone in the group is told when the link changes.</div>' +
@@ -2434,6 +2809,7 @@ export async function renderTutor(root, user, boot) {
     if (!btn) return;
     const act = btn.getAttribute("data-act");
     const id = btn.getAttribute("data-id");
+    if (!owner && OWNER_ACTS.indexOf(act) !== -1) return;
 
     if (act === "tab") {
       state.tab = btn.getAttribute("data-tab");
@@ -2465,11 +2841,20 @@ export async function renderTutor(root, user, boot) {
     } else if (act === "archive-student" || act === "restore-student") {
       const archived = act === "archive-student";
       const s = byId(id);
-      if (archived && !confirmAction("Archive " + (s ? s.name : "this student") + "? They are taken off this page, no new lessons are booked, and they stop getting reminders. Nothing is deleted and you can bring them back.")) return;
+      const upcoming = state.scheduledLessons.filter((l) => {
+        const d = toDate(l.start);
+        return l.student === id && d && d.getTime() > Date.now();
+      }).length;
+      const lessonsText = upcoming
+        ? " Their " + upcoming + " upcoming " + plural(upcoming, "lesson is", "lessons are") + " cancelled and come back if you restore them."
+        : "";
+      if (archived && !confirmAction("Archive " + (s ? s.name : "this student") + "? They are taken off this page, no new lessons are booked, and they stop getting reminders." + lessonsText + " Nothing is deleted and you can bring them back.")) return;
       btn.disabled = true;
       try {
-        await api("PATCH", "/api/students/" + id, { archived: archived });
-        toast(archived ? "Student archived" : "Student restored");
+        const res = await api("PATCH", "/api/students/" + id, { archived: archived });
+        const n = archived ? res.lessonsCancelled : res.lessonsRestored;
+        toast((archived ? "Student archived" : "Student restored") +
+          (n ? " · " + n + " " + plural(n, "lesson", "lessons") + (archived ? " cancelled" : " put back") : ""));
         load();
       } catch (err) {
         toast(err.message, "error");
@@ -2542,7 +2927,11 @@ export async function renderTutor(root, user, boot) {
     } else if (act === "approve" || act === "decline") {
       btn.disabled = true;
       try {
-        await api("POST", "/api/lessons/" + id + "/decision", { approve: act === "approve" });
+        const decided = await sendWithClash((allowClash) => api("POST", "/api/lessons/" + id + "/decision", { approve: act === "approve", allowClash: allowClash }));
+        if (!decided) {
+          btn.disabled = false;
+          return;
+        }
         toast(act === "approve" ? "Request approved" : "Request declined");
         load();
       } catch (err) {

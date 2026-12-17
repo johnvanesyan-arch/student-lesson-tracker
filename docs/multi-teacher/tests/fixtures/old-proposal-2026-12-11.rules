@@ -1,0 +1,191 @@
+rules_version = '2';
+
+// ---------------------------------------------------------------------------
+// PROPOSED multi-teacher rules - 2026-12-11
+//
+// NOT DEPLOYED. This file was written without access to the current
+// firestore.rules (it is not served by Hosting and was not in the workspace).
+// Diff it against the live file before deploying: it reconstructs the expected
+// current behaviour from observed client usage, and may differ in places the
+// client does not exercise.
+//
+// Syntax: rules_version 2 (service wrapper). If the live file uses the
+// rules_version 1 syntax (top-level match blocks), the body below converts
+// unchanged - only the wrapper differs.
+//
+// VERIFIED: compiles under the Firestore emulator and passes the isolation
+// suite in .rules-check/rules.test.mjs (14 checks). One real leak was found
+// and fixed during that run: a teacher could read a student in ANOTHER org
+// whose teacherIds listed them. Teacher access is now org-scoped as well.
+//
+// Design notes
+//   * role and orgId come from Firebase Auth CUSTOM CLAIMS (request.auth.token),
+//     so no get() is needed anywhere. That keeps every rule a pure field test
+//     and avoids the ~10 document-access-per-request limit that a get() in a
+//     list-query rule would hit.
+//   * Per-document scoping uses a denormalised teacherIds array copied onto
+//     lessons / history / groups at write time. Firestore rules cannot filter
+//     a query, so the client query must carry the same filter.
+//   * "tutor"   = owner of the org (full visibility inside the org)
+//     "teacher"= staff member (only assigned students)
+//     "student"= the learner
+// ---------------------------------------------------------------------------
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn()  { return request.auth != null; }
+    function role()      { return request.auth.token.role; }
+    function isOwner()   { return signedIn() && role() == 'tutor'; }
+    function isTeacher() { return signedIn() && role() == 'teacher'; }
+    function isStaff()   { return isOwner() || isTeacher(); }
+    function isStudent() { return signedIn() && role() == 'student'; }
+    function orgId()     { return request.auth.token.orgId; }
+
+    function inOrg()  { return resource.data.orgId == orgId(); }
+
+    // Permanent assignment
+    function mine() {
+      return resource.data.teacherIds != null
+          && resource.data.teacherIds.hasAny([request.auth.uid]);
+    }
+
+    // Temporary cover teacher
+    function covered() {
+      return resource.data.coverTeacherIds != null
+          && resource.data.coverTeacherIds.hasAny([request.auth.uid]);
+    }
+
+    function myStudents() { return mine() || covered(); }
+
+    // A teacher may only touch a document that is BOTH in their own org and
+    // assigned to them. The org check is not optional: teacherIds is copied
+    // between docs, so without it a teacher id listed in another org's
+    // document would grant access across the tenant boundary.
+    function myOrgStudents() { return isTeacher() && inOrg() && myStudents(); }
+
+    // Fields a teacher is allowed to change on a student they own.
+    function teacherStudentFields() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['notes', 'scheduleNote']);
+    }
+
+    // Fields a teacher is allowed to change on a lesson they own.
+    function teacherLessonFields() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['status', 'note', 'history', 'attended', 'feedback']);
+    }
+
+    match /users/{uid} {
+      // A user may read their own profile.
+      allow read: if signedIn() && uid == request.auth.uid;
+
+      // The owner creates teacher accounts.
+      allow create: if isOwner();
+
+      // A user may update their own profile but may never change their own
+      // role or org - otherwise a teacher could promote themselves to owner.
+      allow update: if signedIn() && uid == request.auth.uid
+        && !request.resource.data.diff(resource.data).affectedKeys()
+             .hasAny(['role', 'orgId']);
+
+      // The owner may edit a staff member's profile, but never promote anyone
+      // to owner.
+      allow update: if isOwner() && uid != request.auth.uid
+        && request.resource.data.role != 'tutor';
+
+      allow delete: if isOwner() && uid != request.auth.uid;
+    }
+
+    match /orgs/{oid} {
+      allow read:  if isStaff() && oid == orgId();
+      allow write: if isOwner() && oid == orgId();
+    }
+
+    match /students/{id} {
+      // A student may read their own student document (the client queries it
+      // by user == uid).
+      allow read:   if (isOwner() && inOrg()) || myOrgStudents()
+                     || (isStudent() && resource.data.user == request.auth.uid);
+      allow create: if isOwner() && request.resource.data.orgId == orgId();
+      allow delete: if isOwner() && inOrg();
+
+      // Owner may change anything inside the org.
+      allow update: if isOwner() && inOrg();
+
+      // A teacher may only touch students assigned to them, and only the
+      // harmless fields.
+      allow update: if myOrgStudents() && teacherStudentFields();
+    }
+
+    match /lessons/{id} {
+      // A student may read their own lessons (the client queries them by
+      // user == uid).
+      allow read:   if (isOwner() && inOrg()) || myOrgStudents()
+                     || (isStudent() && resource.data.user == request.auth.uid);
+      allow create: if isOwner() && request.resource.data.orgId == orgId();
+      allow delete: if isOwner() && inOrg();
+
+      allow update: if isOwner() && inOrg();
+      allow update: if myOrgStudents() && teacherLessonFields();
+    }
+
+    match /history/{id} {
+      // A student may read their own history entries.
+      allow read:   if (isOwner() && inOrg()) || myOrgStudents()
+                     || (isStudent() && resource.data.user == request.auth.uid);
+      allow create: if isOwner() && request.resource.data.orgId == orgId();
+      allow update, delete: if isOwner() && inOrg();
+    }
+
+    match /notifications/{id} {
+      // Notifications are addressed to one recipient. The server decides who
+      // receives them - that is where targeting is enforced.
+      allow read:   if signedIn() && resource.data.user == request.auth.uid;
+      allow update: if signedIn() && resource.data.user == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      allow create, delete: if isOwner();
+    }
+
+    match /payments/{id} {
+      // Money is owner-only. Teachers never see tuition.
+      allow read, write: if isOwner() && inOrg();
+    }
+
+    match /groups/{id} {
+      allow read:   if (isOwner() && inOrg()) || myOrgStudents();
+      allow create: if isOwner() && request.resource.data.orgId == orgId();
+      allow update, delete: if isOwner() && inOrg();
+    }
+
+    match /skips/{id} {
+      allow read:   if (isOwner() && inOrg()) || myOrgStudents();
+      allow write:  if isOwner() && inOrg();
+    }
+
+    match /referrals/{id} {
+      allow read, write: if isOwner() && inOrg();
+    }
+
+    match /pushSubscriptions/{uid}/{device} {
+      // A device may only manage its own subscription.
+      allow read, write: if signedIn() && uid == request.auth.uid;
+    }
+
+    match /settings/{id} {
+      allow read:  if isStaff();
+      allow write: if isOwner();
+    }
+
+    match /config/{id} {
+      allow read:  if isStaff();
+      allow write: if isOwner();
+    }
+
+    // Anything not matched above is closed.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+  }
+}

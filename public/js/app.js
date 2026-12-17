@@ -33,6 +33,8 @@ function showFailure(message) {
 
 function bootFailed(e) {
   clearWatchdog();
+  // The screen shows plain words; the console keeps the real error for diagnosis.
+  console.error("App error:", (e && (e.error || e.reason)) || e);
   // Every failure, whatever its shape, is turned into words a student can act on.
   showFailure(friendlyError(e));
 }
@@ -104,7 +106,8 @@ export async function boot() {
       // Notifications are only a extra. If they cannot be set up straight away, the
       // app carries on without them instead of holding up the screen.
       await Promise.race([initPush().catch(() => null), wait(2500)]);
-      if (user.role === "tutor") await renderTutor(root, user, boot);
+      // The owner ("tutor") and teachers share the staff screen; it adapts to the role.
+      if (user.role === "tutor" || user.role === "teacher") await renderTutor(root, user, boot);
       else await renderStudent(root, user, boot);
       clearWatchdog();
       return;
@@ -130,7 +133,20 @@ window.addEventListener("error", (e) => {
   }
   bootFailed(e);
 });
+// A request that was cancelled on purpose is not a failure. The database library
+// cancels its own connection requests (when a live list stops, the network changes
+// or the tab sleeps) and some of those cancellations escape as uncaught
+// "AbortError: signal is aborted without reason". The library reconnects by itself,
+// so showing "The server did not answer" for them only alarms the user.
+function isCancellation(reason) {
+  return !!reason && (reason.name === "AbortError" || /signal is aborted/i.test(String(reason.message || reason)));
+}
+
 window.addEventListener("unhandledrejection", (e) => {
+  if (isCancellation(e.reason)) {
+    console.warn("Ignored a cancelled request:", e.reason);
+    return;
+  }
   bootFailed(e.reason);
 });
 

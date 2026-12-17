@@ -14,17 +14,64 @@ function normalize(snap) {
   return o;
 }
 
+// Who is looking. The owner (role "tutor") reads everything; a teacher reads only
+// documents stamped with their org and their uid. The rules refuse any teacher query
+// without both filters, so every staff query goes through scope().
+let who = { role: "tutor", uid: "", orgId: "" };
+
+export function setViewer(next) {
+  who = { role: next.role || "tutor", uid: next.uid || "", orgId: next.orgId || "" };
+}
+
+function scope() {
+  if (who.role !== "teacher") return [];
+  return [where("orgId", "==", who.orgId), where("teacherIds", "array-contains", who.uid)];
+}
+
 function listen(q, cb) {
   return onSnapshot(q, (snap) => cb(snap.docs.map(normalize)), (err) => {
     console.error("live update failed:", err.message);
   });
 }
 
+// Private fields live in studentPrivate (tutors only) and are added to each student
+// here, so the tutor screens read them as before.
+const PRIVATE_FIELDS = ["note", "phone"];
+
 export function watchStudents(isTutor, uid, cb) {
-  const q = isTutor
-    ? query(collection(db, "students"), orderBy("name"))
-    : query(collection(db, "students"), where("user", "==", uid));
-  return listen(q, cb);
+  if (!isTutor) return listen(query(collection(db, "students"), where("user", "==", uid)), cb);
+  let students = null;
+  let privateById = {};
+  // Only the owner reads studentPrivate (tutor notes and phone numbers); a teacher's
+  // students come without them.
+  const owner = who.role !== "teacher";
+  const emit = () => {
+    if (!students) return;
+    cb(students.map((s) => {
+      const p = privateById[s.id] || {};
+      const out = Object.assign({}, s);
+      // A student not moved over yet still has the fields on its own record.
+      PRIVATE_FIELDS.forEach((k) => { out[k] = owner ? (p[k] !== undefined ? p[k] : (s[k] || "")) : ""; });
+      return out;
+    }));
+  };
+  const stopStudents = listen(query(collection(db, "students"), ...scope(), orderBy("name")), (list) => {
+    students = list;
+    emit();
+  });
+  if (!owner) return stopStudents;
+  const stopPrivate = onSnapshot(collection(db, "studentPrivate"), (snap) => {
+    const next = {};
+    snap.docs.forEach((d) => { next[d.id] = d.data(); });
+    privateById = next;
+    emit();
+  }, (err) => {
+    console.error("live update failed:", err.message);
+  });
+  return () => {
+    stopStudents();
+    stopPrivate();
+  };
 }
 
 export function watchLessons(isTutor, uid, cb) {
@@ -33,17 +80,22 @@ export function watchLessons(isTutor, uid, cb) {
   const from = new Date(Date.now() - (isTutor ? 14 : 365) * 86400000);
   const to = new Date(Date.now() + 35 * 86400000);
   const q = isTutor
-    ? query(collection(db, "lessons"), where("start", ">=", from), where("start", "<=", to), orderBy("start"))
+    ? query(collection(db, "lessons"), ...scope(), where("start", ">=", from), where("start", "<=", to), orderBy("start"))
     : query(collection(db, "lessons"), where("user", "==", uid), where("start", ">=", from), orderBy("start"));
   return listen(q, cb);
 }
 
-export function watchLessonsByStatus(status, cb) {
-  return listen(query(collection(db, "lessons"), where("status", "==", status)), cb);
+// With `since`, only lessons last changed on or after that date. The tutor screen uses
+// this for done lessons, which otherwise grow by every lesson ever taught.
+export function watchLessonsByStatus(status, cb, since) {
+  const q = since
+    ? query(collection(db, "lessons"), ...scope(), where("status", "==", status), where("updatedAt", ">=", since))
+    : query(collection(db, "lessons"), ...scope(), where("status", "==", status));
+  return listen(q, cb);
 }
 
 export async function fetchScheduledForStudent(studentId) {
-  const q = query(collection(db, "lessons"), where("student", "==", studentId), where("status", "==", "scheduled"), orderBy("start"), limit(20));
+  const q = query(collection(db, "lessons"), ...scope(), where("student", "==", studentId), where("status", "==", "scheduled"), orderBy("start"), limit(20));
   const snap = await getDocs(q);
   return snap.docs.map(normalize);
 }
@@ -55,7 +107,7 @@ export async function fetchOwnLessonsRange(uid, from, to) {
 }
 
 export async function fetchLessonsRange(from, to) {
-  const q = query(collection(db, "lessons"), where("start", ">=", from), where("start", "<=", to), orderBy("start"));
+  const q = query(collection(db, "lessons"), ...scope(), where("start", ">=", from), where("start", "<=", to), orderBy("start"));
   const snap = await getDocs(q);
   return snap.docs.map(normalize);
 }
@@ -72,7 +124,7 @@ export function watchHistory(uid, cb) {
 
 // Every package ever added, so the tutor view can tell where a student's current package began.
 export function watchPackageStarts(cb) {
-  const q = query(collection(db, "history"), where("type", "in", ["package", "start"]));
+  const q = query(collection(db, "history"), ...scope(), where("type", "in", ["package", "start"]));
   return listen(q, cb);
 }
 
@@ -83,7 +135,7 @@ export function watchOwnHistory(uid, cb) {
 }
 
 export async function historyForStudent(studentId) {
-  const q = query(collection(db, "history"), where("student", "==", studentId), orderBy("createdAt", "desc"), limit(100));
+  const q = query(collection(db, "history"), ...scope(), where("student", "==", studentId), orderBy("createdAt", "desc"), limit(100));
   const snap = await getDocs(q);
   return snap.docs.map(normalize);
 }

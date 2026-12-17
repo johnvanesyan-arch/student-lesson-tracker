@@ -14,7 +14,7 @@ export function headerHtml(user, unread, extraHtml) {
   // rest moves into a menu, so the bar keeps to one row. The same buttons are in both places;
   // clicks are handled by data-act, so nothing else needs to know.
   return '<header class="topbar"><div class="topbar-inner">' +
-    '<div class="brand"><h1>Lesson App</h1><span class="role">' + esc(user.role === "tutor" ? "Tutor" : "Student") + "</span></div>" +
+    '<div class="brand"><h1>Lesson App</h1><span class="role">' + esc(user.role === "tutor" ? "Tutor" : user.role === "teacher" ? "Teacher" : "Student") + "</span></div>" +
     '<div class="top-actions">' +
       '<span class="hide-sm">' + install + pushBtn + extra + "</span>" +
       '<button class="bell" data-act="bell" aria-label="Notifications">' + bellIcon() +

@@ -176,10 +176,11 @@ export async function loadProfile() {
     uid: user.uid,
     email: user.email || "",
     name: data.name || user.displayName || "",
-    role: data.role || "student"
+    role: data.role || "student",
+    orgId: data.orgId || ""
   };
   try {
-    localStorage.setItem(PROFILE_CACHE + user.uid, JSON.stringify({ name: next.name, role: next.role }));
+    localStorage.setItem(PROFILE_CACHE + user.uid, JSON.stringify({ name: next.name, role: next.role, orgId: next.orgId }));
   } catch (e) {
     // No room on the device, or storage is blocked. The app still works.
   }
