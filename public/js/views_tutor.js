@@ -49,7 +49,8 @@ export async function renderTutor(root, user, boot) {
   function coverActive(s) {
     const now = Date.now();
     return (Array.isArray(s && s.cover) ? s.cover : []).some((c) => {
-      const until = c && toDate(c.until);
+      // Nested dates are not converted by data.js, so cover.until is still a Firestore Timestamp.
+      const until = c && c.until && typeof c.until.toDate === "function" ? c.until.toDate() : c && toDate(c.until);
       return c && c.uid === user.uid && until && until.getTime() > now;
     });
   }
@@ -211,11 +212,13 @@ export async function renderTutor(root, user, boot) {
   function teacherPickerHtml(label, selected, help) {
     if (!owner || !state.staffLoaded) return "";
     const chosen = Array.isArray(selected) ? selected : [];
-    const teachers = state.staff.filter((t) => t.role === "teacher" || chosen.indexOf(t.uid) !== -1);
+    // Co-tutors are listed too, so their students can be assigned before they become
+    // teachers (PLAN section 12, step 12b).
+    const teachers = state.staff.filter((t) => !t.self || chosen.indexOf(t.uid) !== -1);
     if (!teachers.length) return "";
     return '<div class="field" data-teacher-picker><label>' + esc(label) + '</label><div class="member-pick">' +
       teachers.map((t) => '<label class="check"><input type="checkbox" data-teacher value="' + esc(t.uid) + '"' +
-        (chosen.indexOf(t.uid) !== -1 ? " checked" : "") + "> <span>" + esc(t.name || t.email) + "</span></label>").join("") +
+        (chosen.indexOf(t.uid) !== -1 ? " checked" : "") + "> <span>" + esc(t.name || t.email) + (t.role === "tutor" ? " (owner account)" : "") + "</span></label>").join("") +
       '</div><div class="help">' + esc(help) + "</div></div>";
   }
 
@@ -642,11 +645,11 @@ export async function renderTutor(root, user, boot) {
         '<div class="row-main"><div class="row-title">' + esc(s ? s.name : "Unknown student") + "</div>" +
         '<div class="row-sub">' + l.duration + " min" + (l.note ? " · " + esc(l.note) : "") + "</div></div>" +
         statusBadge(l) +
-        '<div class="row-actions">' +
+        '<div class="row-actions">' + (!mayAct(l) ? "" :
           (isDone
             ? '<button class="btn small ghost" data-act="undo-done" data-id="' + l.id + '">Undo</button>'
             : '<button class="btn small primary" data-act="lesson-done-id" data-id="' + l.id + '">Done</button>') +
-          '<button class="btn small ghost" data-act="note-lesson" data-id="' + l.id + '">Note</button>' +
+          '<button class="btn small ghost" data-act="note-lesson" data-id="' + l.id + '">Note</button>') +
         "</div></div>";
     }).join("");
     return html + "</div>";
@@ -1068,7 +1071,7 @@ export async function renderTutor(root, user, boot) {
       const sub = l.group
         ? esc(dayLabel(when)) + " · " + members + " " + plural(members, "student", "students")
         : esc(dayLabel(when)) + (l.note ? " · " + esc(l.note) : "");
-      const actions = l.group
+      const actions = !mayAct(l) ? "" : l.group
         ? '<button class="btn small primary" data-act="group-done" data-group="' + esc(l.group) + '" data-start="' + esc(l.start) + '">Done for all</button>'
         : '<button class="btn small primary" data-act="lesson-done-id" data-id="' + esc(l.id) + '">Done</button>' +
           '<button class="btn small ghost" data-act="cancel-lesson" data-id="' + esc(l.id) + '">Cancel</button>';
@@ -1327,7 +1330,7 @@ export async function renderTutor(root, user, boot) {
         return '<div class="row"><div class="row-main"><div class="row-title">' + esc(n.title) + "</div>" +
           (n.body ? '<div class="row-sub">' + esc(n.body) + "</div>" : "") +
           '<div class="row-sub">' + esc(fmtRelative(n.created)) + "</div></div>" +
-          '<div class="row-actions">' + (meta.studentId ? '<button class="btn small" data-act="reply-message" data-id="' + esc(meta.studentId) + '">Reply</button>' : "") + "</div></div>";
+          '<div class="row-actions">' + (meta.studentId && teachesStudent(byId(meta.studentId)) ? '<button class="btn small" data-act="reply-message" data-id="' + esc(meta.studentId) + '">Reply</button>' : "") + "</div></div>";
       }).join("") + "</div>";
     }
     const refs = state.referrals || [];
@@ -1355,9 +1358,9 @@ export async function renderTutor(root, user, boot) {
       return '<div class="row"><div class="row-main"><div class="row-title">' + esc(s ? s.name : "Student") + "</div>" +
         '<div class="row-sub">Currently ' + esc(fmtDateTime(lesson.start)) + " · " + esc(what) +
         (lesson.requestNote ? " · “" + esc(lesson.requestNote) + "”" : "") + "</div></div>" +
-        '<div class="row-actions">' +
+        '<div class="row-actions">' + (!mayAct(lesson) ? '<span class="badge muted">For their teacher</span>' :
           '<button class="btn small primary" data-act="approve" data-id="' + lesson.id + '">Approve</button>' +
-          '<button class="btn small ghost" data-act="decline" data-id="' + lesson.id + '">Decline</button>' +
+          '<button class="btn small ghost" data-act="decline" data-id="' + lesson.id + '">Decline</button>') +
         "</div></div>";
     }).join("") + "</div>";
   }
@@ -1591,7 +1594,7 @@ export async function renderTutor(root, user, boot) {
     }
     const accountHtml = s.user
       ? '<p class="hint">This student has an account and can see their lessons.</p>' +
-        '<div class="btn-row"><button type="button" class="btn small" data-message>Send a message</button>' +
+        '<div class="btn-row">' + (teachesStudent(s) ? '<button type="button" class="btn small" data-message>Send a message</button>' : "") +
         '<button type="button" class="btn small ghost" data-reset-password>Reset password</button></div>'
       : '<p class="hint">No account yet.' + (owner ? " Create an invite link and send it to the student." : "") + "</p>" +
         '<button type="button" class="btn small" data-invite>Create invite link</button>' +
@@ -1771,8 +1774,9 @@ export async function renderTutor(root, user, boot) {
   }
 
   function openBulkLessonForm() {
-    if (!state.students.length) return toast("Add a student first", "error");
-    const options = state.students.map((s) => '<option value="' + s.id + '">' + esc(s.name) + "</option>").join("");
+    const mine = state.students.filter((s) => teachesStudent(s));
+    if (!mine.length) return toast(owner ? "Add a student first" : "You have no students of your own to add lessons for", "error");
+    const options = mine.map((s) => '<option value="' + s.id + '">' + esc(s.name) + "</option>").join("");
     const today = toLocalInput(new Date()).slice(0, 10);
     const rowHtml = () =>
       '<div class="bulk-row">' +
@@ -1909,6 +1913,17 @@ export async function renderTutor(root, user, boot) {
   // Links and materials for a student who is not in a group.
   function personalLinksHtml(s) {
     const list = Array.isArray(s.materials) ? s.materials : [];
+    // A teacher who sees this student only through a group reads these, but may not change them.
+    if (!teachesStudent(s)) {
+      return '<div class="panel" style="padding:14px">' +
+        '<p class="row-sub">Video call link: ' + (s.callUrl ? '<a href="' + esc(s.callUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(s.callUrl) + "</a>" : "none") + "</p>" +
+        '<div class="section-title" style="margin-top:10px">Materials</div>' +
+        (list.length
+          ? list.map((m) => '<div class="row"><div class="row-main"><div class="row-title">' + esc(m.title || m.url) + "</div>" +
+              '<div class="row-sub"><a href="' + esc(m.url) + '" target="_blank" rel="noopener noreferrer">' + esc(m.url) + "</a></div></div></div>").join("")
+          : '<p class="hint">No materials yet.</p>') +
+        '<p class="hint">Only this student\'s own teachers change these.</p></div>';
+    }
     let html = '<div class="panel" style="padding:14px">' +
       '<div class="field" style="margin-bottom:6px"><label for="sCall">Video call link (optional)</label>' +
       '<div class="row2"><input id="sCall" type="url" placeholder="https://meet.google.com/..." value="' + esc(s.callUrl || "") + '" style="min-width:0">' +

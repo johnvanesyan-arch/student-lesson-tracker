@@ -74,7 +74,7 @@ steps 11–12). Do them one person at a time.
 
 ## How this was tested (emulators, 17 Dec 2026)
 
-- `functions`: `npm test` → 32 pass (13 Phase 0, 19 Phase 2). Mutation check: breaking visibility,
+- `functions`: `npm test` → 33 pass (13 Phase 0, 20 Phase 2). Mutation check: breaking visibility,
   per-lesson permission, notification targeting, clash scoping or cover expiry each made tests fail.
 - Rules: `docs/multi-teacher/tests` → 16 pass against the root `firestore.rules`; the old-proposal
   suite (8) still passes.

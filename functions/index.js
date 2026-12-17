@@ -1728,6 +1728,9 @@ app.post("/students/:id/materials", wrap(async (req, res) => {
   if (!me) return;
   const student = await staffStudent(me, req.params.id, res);
   if (!student) return;
+  if (!teachesStudent(me, student)) {
+    return res.status(403).json({ error: "Only " + student.name + "'s own teachers can do that." });
+  }
   const title = cleanText(req.body.title, 120);
   const url = cleanText(req.body.url, 400);
   if (!url || !/^https?:\/\//i.test(url)) return res.status(400).json({ error: "The link must start with http:// or https://." });
@@ -1747,6 +1750,9 @@ app.delete("/students/:id/materials/:materialId", wrap(async (req, res) => {
   if (!me) return;
   const student = await staffStudent(me, req.params.id, res);
   if (!student) return;
+  if (!teachesStudent(me, student)) {
+    return res.status(403).json({ error: "Only " + student.name + "'s own teachers can do that." });
+  }
   const list = (Array.isArray(student.materials) ? student.materials : []).filter((m) => m.id !== req.params.materialId);
   await db.collection("students").doc(student.id).update({ materials: list, updatedAt: TS.now() });
   res.json({ ok: true });
@@ -1758,6 +1764,9 @@ app.post("/students/:id/link", wrap(async (req, res) => {
   if (!me) return;
   const student = await staffStudent(me, req.params.id, res);
   if (!student) return;
+  if (!teachesStudent(me, student)) {
+    return res.status(403).json({ error: "Only " + student.name + "'s own teachers can do that." });
+  }
   const url = cleanText(req.body.callUrl, 400);
   if (url && !/^https?:\/\//i.test(url)) return res.status(400).json({ error: "The link must start with http:// or https://." });
   await db.collection("students").doc(student.id).update({ callUrl: url, updatedAt: TS.now() });
@@ -1772,6 +1781,9 @@ app.post("/students/:id/notify", wrap(async (req, res) => {
   if (!title) return res.status(400).json({ error: "Write a short message first." });
   const student = await staffStudent(me, req.params.id, res);
   if (!student) return;
+  if (!teachesStudent(me, student)) {
+    return res.status(403).json({ error: "Only " + student.name + "'s own teachers can do that." });
+  }
   if (!student.user) return res.status(400).json({ error: student.name + " has not created an account yet." });
   const result = await notifyUser(student.user, { type: "schedule", title: title, body: text });
   res.json({ ok: true, pushed: result ? result.sent : 0 });

@@ -211,6 +211,21 @@ test("owner-only endpoints refuse teachers; teacher endpoints refuse students", 
   assert.equal((await call("owner", "GET", "/payments")).status, 200);
 });
 
+test("a group-only teacher reads a student but cannot change their link, materials or message them", async () => {
+  // tB sees sA only through the group; tA is sA's own teacher.
+  assert.equal((await call("tB", "GET", "/students/sA")).status, 200);
+  assert.equal((await call("tB", "POST", "/students/sA/link", { callUrl: "https://x.test/b" })).status, 403);
+  assert.equal((await call("tB", "POST", "/students/sA/materials", { title: "x", url: "https://x.test/m" })).status, 403);
+  assert.equal((await call("tB", "POST", "/students/sA/notify", { title: "hi" })).status, 403);
+  assert.equal((await call("tA", "POST", "/students/sA/link", { callUrl: "https://x.test/a" })).status, 200);
+  assert.equal((await get("students/sA")).callUrl, "https://x.test/a");
+  const m = await call("tA", "POST", "/students/sA/materials", { title: "W1", url: "https://x.test/w1" });
+  assert.equal(m.status, 201, JSON.stringify(m.body));
+  const id = (await get("students/sA")).materials[0].id;
+  assert.equal((await call("tB", "DELETE", "/students/sA/materials/" + id)).status, 403);
+  assert.equal((await get("students/sA")).materials.length, 1);
+});
+
 /* ---------- assigning and restamping ---------- */
 
 test("owner assigns teachers: student, lessons and history are restamped", async () => {

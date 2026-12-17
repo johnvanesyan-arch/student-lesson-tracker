@@ -467,7 +467,7 @@ Built as planned in 8.1–8.5, with these additions found while building:
 The client side (sections 6 and 10) is built too; see `RUNBOOK-phase2.md` for deploy order, checks and
 behaviour changes (notably: the time zone is sent only when none is set yet).
 
-Tested on the emulators: `functions/test/phase2.test.js` (19 tests; 32 with Phase 0). A mutation check
+Tested on the emulators: `functions/test/phase2.test.js` (20 tests; 33 with Phase 0). A mutation check
 (each rule broken in turn: visibility, per-lesson action, notification targeting, clash scoping, cover
 expiry) made at least one test fail every time.
 
