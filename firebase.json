@@ -6,6 +6,7 @@
     { "source": "functions", "codebase": "default", "ignore": ["node_modules", ".git", "*.log"] }
   ],
   "hosting": {
+    "site": "student-lesson-tracker-e42f5",
     "public": "public",
     "ignore": ["firebase.json", "**/.*", "**/node_modules/**"],
     "headers": [
