@@ -1,6 +1,10 @@
 # Phase 0 runbook: indexes, stamping, backfill
 
-**Status:** built and tested against the emulators on 17 Dec 2026. **Not deployed.**
+**Status:** **deployed 17 Dec 2026, 12:55–13:03 UTC**, together with Phase 2, cover and the live code
+merged from `claude/laughing-babbage-u4snyz` (commit `5f0c83f`). Backup taken first:
+`gs://student-lesson-tracker-e42f5-backups/before-multi-teacher-2026-12-17T12-54-30-003Z` (119 documents).
+Org id `main`; backfill wrote 73 records, the second run 0. **Deploy only from this branch from now on:**
+the laughing-babbage branch no longer has the multi-teacher code, and a deploy from it would undo it.
 **Visible change for anyone:** none. The app, the rules and every permission stay as they are.
 
 > **Deploying from this branch? Use the combined order below.** The branch now also holds Phase 2
