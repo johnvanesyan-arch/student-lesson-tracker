@@ -49,7 +49,7 @@ The ones marked **open** need your call (section 15). The rest follow from the c
 | D5 | Money is owner-only | Recommended (11 Dec). One leftover exposure is described in section 13 |
 | D6 | A student can have several teachers | Recommended (11 Dec) |
 | D7 | What a teacher may do through the API | **Decided 17 Dec**: the tables in section 8.2 |
-| D8 | What happens to existing second "tutor" accounts | **Open**: section 12, step 0 |
+| D8 | What happens to existing second "tutor" accounts | **Decided 17 Dec**: converted to `teacher`, in Phase 3 (section 12) |
 | D9 | Who teaches a group | **Open**: assumption in section 4.4 |
 | D10 | Cover teachers now or later | **Open**: section 11 |
 
@@ -408,7 +408,8 @@ yet, and change it only from Settings.
 ### 8.4 Staff accounts
 
 - `POST /tutors` creates `role: "teacher"` with the owner's `orgId` (today it creates a co-owner).
-- `DELETE /tutors/:uid`: removes the uid from every student's `teachers` and from every group, restamps,
+- `DELETE /tutors/:uid`: must accept `role: "teacher"` (today it answers 404 for anyone who is not a
+  `tutor`, `index.js:2656`, so converted or new teachers could not be removed). It removes the uid from every student's `teachers` and from every group, restamps,
   then deletes the account. Refuse to delete the last owner.
 - `GET /tutors` → all staff of the org, with role.
 - Queries `where("role","==","tutor")` at `index.js:237, 890, 904, 2622, 2672` need review: bootstrap
@@ -481,9 +482,11 @@ function and one scheduler step.
 Each phase is deployable and reversible on its own.
 
 **Phase 0: data (nothing visible changes)**
-0. **Decide D8:** list `users` with `role == "tutor"`. Today each of them is a full co-owner. Either keep
-   them as owners, or convert them to `teacher` in step 3. Converting removes their access to money and
-   other students the moment Phase 3 assigns students.
+0. **Name the owner (D8).** List `users` with `role == "tutor"`. Every one except you will become a
+   `teacher` in Phase 3 (D8). The backfill takes **your uid as an explicit parameter**, and refuses to run if
+   that uid is not a `tutor`. It does not guess. `config/tutor` records the email of the first account
+   (`index.js:915`), which is a useful cross-check but not proof: that account may have been deleted since.
+   The backfill does **not** change anyone's role.
 1. Deploy the new indexes (section 7). Wait until they show *Enabled*.
 2. Deploy server code that **stamps** the new fields on new documents (section 8.3) but changes no
    permissions.
@@ -493,6 +496,9 @@ Each phase is deployable and reversible on its own.
    - every lesson and history entry: `orgId` and the student's `teacherIds`;
    - groups: `orgId`, `teachers: [ownerUid]`; payments, skips, posts, referrals: `orgId`.
    - At the end it reports counts of documents still missing `orgId` or `teacherIds`. That count must be 0.
+   - Roles stay as they are. Converting the extra tutors now would cut them off at once: the app still
+     running in Phase 0 sends anyone who is not `tutor` to the student screen (`app.js:107`), and the
+     server refuses them every staff action (`requireTutor`, `index.js:866`).
 4. Rollback: nothing to undo. Extra fields are ignored by the current app.
 
 **Phase 1: rules**
@@ -507,10 +513,19 @@ Each phase is deployable and reversible on its own.
 9. Client: sections 6 and 10, `sw.js` cache `v3`.
 10. Deploy functions first, then hosting. The owner experience must be unchanged.
 
-**Phase 3: first real teacher**
+**Phase 3: first real teacher, then convert the existing tutors (D8)**
 11. Create one teacher via Staff → Add. Assign two students. On the teacher's phone, check every item in
     section 14 by hand.
-12. Then the rest of the staff.
+12. For each existing extra tutor, one at a time:
+    a. tell them first: from now on they see only their own students, no payments, no export, no staff settings;
+    b. assign their students (student form → Teachers) and the groups they teach. While they are still a
+       `tutor`, this changes nothing for them;
+    c. change their role to `teacher` and their `orgId` to yours, with a one-off admin call (`users/{uid}`
+       is server-only). Rules and server read the role on every request, so the change applies at once;
+       no sign-out is needed [emulator B7];
+    d. on their phone: they see exactly their students (section 14, checks 4–6).
+    Rollback for one person: set the role back to `tutor`.
+13. Then add new staff.
 
 **Phase 4: owner limited to org (only when you start on SaaS)**
 13. Owner queries get the `orgId` filter, plus the owner-shaped indexes and the rule change in
@@ -557,8 +572,8 @@ Each phase is deployable and reversible on its own.
 
 1. ~~**D7: teacher permissions.**~~ **Decided 17 Dec 2026:** the tables in 8.2 as proposed. Teachers
    may move and add lessons for their own students.
-2. **D8: existing extra "tutor" accounts.** Recommended: convert to `teacher` unless that person is a
-   real co-owner who should see money.
+2. ~~**D8: existing extra "tutor" accounts.**~~ **Decided 17 Dec 2026:** convert all of them to
+   `teacher`, one at a time in Phase 3 (section 12, step 12), after their students are assigned.
 3. **D9: groups taught by a set teacher, as in 4.4.** Recommended yes.
 4. **D10: cover.** Recommended: data now, UI later.
 5. **Invite tokens off the student document** (section 13). Low risk (checked 17 Dec). Optional; do it only if Phase 2 has room.
