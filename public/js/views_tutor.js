@@ -14,6 +14,15 @@ const LOG_LABEL = { start: "Package started", lesson: "Lesson done", package: "N
 let activeTutorCleanup = null;
 let activeDocClick = null;
 
+// The Cards/List choice is remembered on this device.
+function readStudentView() {
+  try {
+    return localStorage.getItem("studentView") === "list" ? "list" : "cards";
+  } catch (e) {
+    return "cards";
+  }
+}
+
 export async function renderTutor(root, user, boot) {
   if (activeTutorCleanup) {
     try { activeTutorCleanup(); } catch (e) { /* already gone */ }
@@ -26,7 +35,7 @@ export async function renderTutor(root, user, boot) {
     reportMonth: monthStart(new Date()), reportLessons: [],
     payments: [], moneyLoaded: false, currency: "AED", timezone: "", packageStarts: {}, referrals: [], unmarked: [], unmarkedLoaded: false, cacheUsed: false, archivedView: { students: false, groups: false },
     groups: [], groupsLoaded: false,
-    attn: ""
+    attn: "", studentFilter: "all", studentView: readStudentView()
   };
   const unsubs = [];
   let timer = null;
@@ -503,14 +512,65 @@ export async function renderTutor(root, user, boot) {
     return html;
   }
 
+  function hasUnpaid(s) {
+    return state.payments.some((p) => p.student === s.id && !p.paid);
+  }
+
+  // The quick filters above the student list. "Need a package" and "ending soon" follow the same
+  // rules as the chips at the top of the page.
+  const STUDENT_FILTERS = [
+    { id: "due", label: "Need a package", test: (s) => needsPackage(s) },
+    { id: "soon", label: "Ending soon", test: (s) => !s.paused && compute(s).status === "soon" },
+    { id: "unpaid", label: "Unpaid", test: (s) => hasUnpaid(s) },
+    { id: "paused", label: "Paused", test: (s) => !!s.paused }
+  ];
+
+  function studentFiltersHtml(current) {
+    const counts = {};
+    STUDENT_FILTERS.forEach((f) => { counts[f.id] = current.filter(f.test).length; });
+    const chip = (id, label, n) => '<button type="button" class="f' + (state.studentFilter === id ? " on" : "") + '" data-act="students-filter" data-filter="' + id +
+      '" aria-pressed="' + (state.studentFilter === id) + '">' + esc(label) + " " + n + "</button>";
+    let html = '<div class="filters">' + chip("all", "All", current.length);
+    STUDENT_FILTERS.forEach((f) => {
+      // A filter with nobody in it is left out, unless it is the one in use.
+      if (f.id === "unpaid" && !state.moneyLoaded) return;
+      if (counts[f.id] > 0 || state.studentFilter === f.id) html += chip(f.id, f.label, counts[f.id]);
+    });
+    return html + "</div>";
+  }
+
+  // A compact row for each student, for when there are too many cards to scan.
+  function studentRowHtml(s) {
+    const c = compute(s);
+    const next = upcoming(s.id)[0] || null;
+    const badge = s.paused ? '<span class="badge paused">Paused</span>' : '<span class="badge ' + c.status + '">' + LABEL[c.status] + "</span>";
+    const unpaid = hasUnpaid(s) ? '<span class="badge soon">Not paid</span>' : "";
+    const sub = [
+      c.remaining + " / " + s.bought + " left",
+      c.finish ? "runs out " + fmtDateInZone(c.finish, state.timezone) : (c.perWeek > 0 ? "" : "no weekly times"),
+      next ? "next " + fmtDateTime(next.start) : "no lesson scheduled"
+    ].filter(Boolean).join(" \u00b7 ");
+    return '<div class="row student-row s-' + (s.paused ? "paused" : c.status) + '"><div class="row-main"><div class="row-title">' +
+      '<button type="button" class="namelink" data-act="details" data-id="' + esc(s.id) + '">' + esc(s.name) + "</button></div>" +
+      '<div class="row-sub">' + esc(sub) + "</div></div>" +
+      '<div class="row-badges">' + badge + unpaid + (s.archived ? '<span class="badge muted">Archived</span>' : "") + "</div>" +
+      '<div class="card-actions">' + cardActionsHtml(s) + "</div></div>";
+  }
+
   function studentsTab() {
     const q = state.search.trim().toLowerCase();
     const archivedCount = state.students.filter((s) => s.archived).length;
-    const list = sortedStudents()
-      .filter((s) => (state.archivedView.students ? !!s.archived : !s.archived))
+    const current = sortedStudents().filter((s) => (state.archivedView.students ? !!s.archived : !s.archived));
+    // Filters are for the current students; the archive is shown whole.
+    const filter = state.archivedView.students ? null : STUDENT_FILTERS.find((f) => f.id === state.studentFilter);
+    const list = current
+      .filter((s) => !filter || filter.test(s))
       .filter((s) => !q || s.name.toLowerCase().indexOf(q) !== -1 || (s.note || "").toLowerCase().indexOf(q) !== -1);
+    const viewBtn = (id, label) => '<button type="button" class="' + (state.studentView === id ? "on" : "") + '" data-act="students-view" data-view="' + id +
+      '" aria-pressed="' + (state.studentView === id) + '">' + label + "</button>";
     let html = '<div class="section-head"><h2>' + (state.archivedView.students ? "Archived students" : "Students") + '</h2><div class="btn-row">' +
       '<input class="search" id="search" type="search" placeholder="Search students" aria-label="Search students" value="' + esc(state.search) + '">' +
+      '<span class="seg" role="group" aria-label="Show students as">' + viewBtn("cards", "Cards") + viewBtn("list", "List") + "</span>" +
       (archivedCount || state.archivedView.students ? '<button class="btn ghost small" data-act="toggle-archived" data-kind="students">' + (state.archivedView.students ? "Show current students" : "Archived (" + archivedCount + ")") + "</button>" : "") +
       '<button class="btn primary" data-act="add-student">+ Add student</button></div></div>';
     // Without a connection the copy saved on this device is used.
@@ -527,12 +587,16 @@ export async function renderTutor(root, user, boot) {
       return html + '<div class="empty"><h2>No students yet</h2><p>Add your first student with their package and weekly lesson times.</p>' +
         '<button class="btn primary" data-act="add-student">+ Add student</button></div>';
     }
+    if (current.length && !state.archivedView.students) html += studentFiltersHtml(current);
     if (!list.length) {
-      if (state.archivedView.students) {
+      if (state.archivedView.students && !current.length) {
         return html + '<div class="empty"><h2>Nothing is archived</h2><p>Students you archive are kept here, out of the way, and can always be brought back.</p></div>';
       }
-      return html + '<div class="empty"><h2>Nothing to show</h2><p>No students match that search.</p></div>';
+      const why = filter && q ? "this filter and search" : filter ? "this filter" : "that search";
+      return html + '<div class="empty"><h2>Nothing to show</h2><p>No students match ' + why + '.</p>' +
+        (filter || q ? '<button class="btn" data-act="students-clear">' + (filter && q ? "Clear filter and search" : filter ? "Show all students" : "Clear search") + "</button>" : "") + "</div>";
     }
+    if (state.studentView === "list") return html + '<div class="panel list-panel">' + list.map(studentRowHtml).join("") + "</div>";
     return html + '<div class="grid">' + list.map(cardHtml).join("") + "</div>";
   }
 
@@ -2334,6 +2398,19 @@ export async function renderTutor(root, user, boot) {
     } else if (act === "attn") {
       const key = btn.getAttribute("data-key");
       state.attn = state.attn === key ? "" : key;
+      render();
+    } else if (act === "students-filter") {
+      // Pressing the filter that is already on turns it off.
+      const f = btn.getAttribute("data-filter");
+      state.studentFilter = state.studentFilter === f ? "all" : f;
+      render();
+    } else if (act === "students-clear") {
+      state.studentFilter = "all";
+      state.search = "";
+      render();
+    } else if (act === "students-view") {
+      state.studentView = btn.getAttribute("data-view") === "list" ? "list" : "cards";
+      try { localStorage.setItem("studentView", state.studentView); } catch (err) { /* not remembered */ }
       render();
     } else if (act === "toggle-archived") {
       const kind = btn.getAttribute("data-kind") || "students";

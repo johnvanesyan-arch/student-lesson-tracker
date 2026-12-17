@@ -301,6 +301,31 @@ dialog::backdrop{background:rgba(17,24,39,.45)}
   .member-name{min-width:0}
 }
 
+/* students: view switch, filters, compact rows */
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--panel)}
+.seg button{appearance:none;border:0;background:transparent;padding:9px 13px;font-size:13px;font-weight:600;cursor:pointer;color:var(--muted)}
+.seg button.on{background:var(--accent-soft);color:var(--accent)}
+.seg button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.filters{display:flex;gap:6px;margin:0 0 14px;flex-wrap:wrap}
+.f{appearance:none;border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:6px 12px;font-size:13px;color:var(--muted);cursor:pointer;white-space:nowrap}
+.f:hover{border-color:#d1d5db;color:var(--ink)}
+.f.on{background:var(--ink);border-color:var(--ink);color:#fff}
+.f:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.list-panel{overflow:visible}
+.list-panel .row:first-child{border-radius:var(--radius) var(--radius) 0 0}
+.list-panel .row:last-child{border-radius:0 0 var(--radius) var(--radius)}
+.student-row{border-left:5px solid var(--ok-line)}
+.student-row.s-empty,.student-row.s-due{border-left-color:var(--danger)}
+.student-row.s-soon{border-left-color:var(--warn)}
+.student-row.s-paused{border-left-color:#d1d5db;opacity:.8}
+.row-badges{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
+.student-row .card-actions{margin-top:0;flex-wrap:nowrap}
+.student-row .cardmenu-list{bottom:auto;top:calc(100% + 6px)}
+@media (max-width:520px){
+  .filters{flex-wrap:nowrap;overflow-x:auto;padding-bottom:2px}
+  .student-row .card-actions{width:100%}
+}
+
 /* attention chips */
 .attn{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
 .attn-list{margin:-4px 0 14px}
