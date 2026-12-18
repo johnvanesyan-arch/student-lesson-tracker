@@ -842,3 +842,11 @@ stays owner-only in the rules; a teacher who is switched on gets the phone, and 
 `GET /students/:id` (`phoneShared: true`) when they teach the student one-to-one or cover them right now
 (`teachesStudent`). Group-only teachers never get it. The owner's notes are never sent to teachers. The
 details screen shows "Not shared" when it is off.
+
+**Group attendance (18 Dec 2026).** Group details → Attendance (owner and the group's teachers with
+running cover; `GET /groups/:id/attendance?days=30|90|0`, default 90). From each member's record of
+past sessions: done = there, done + noShow = missed ("told us" when `absentNotice` or `lateCancel`),
+all records cancelled = cancelled session, still scheduled = not marked. Per student: there, missed,
+told us, rate = there ÷ (there + missed); former members who have records are listed as "left". Per
+period: lessons held, average students per lesson, cancelled, not marked, and the last 8 sessions with
+who missed. Rates under 75% are highlighted (an arbitrary marker, not a rule).

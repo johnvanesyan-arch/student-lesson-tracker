@@ -3080,6 +3080,30 @@ export async function renderTutor(root, user, boot) {
     });
   }
 
+
+  // Who came to a group's lessons: per student, and the latest sessions.
+  function attendanceHtml(a) {
+    if (!a.sessions.held && !a.sessions.unmarked) return '<p class="hint">No lessons held in this period yet.</p>';
+    let html = '<div class="kv">' +
+      metric(String(a.sessions.held), plural(a.sessions.held, "lesson held", "lessons held")) +
+      metric(a.averagePresent === null ? "—" : String(a.averagePresent), "students per lesson") +
+      metric(String(a.sessions.cancelled), "cancelled") +
+      metric(String(a.sessions.unmarked), "not marked") + "</div>";
+    if (a.members.length) {
+      html += '<div class="log-wrap"><table class="log"><thead><tr><th>Student</th><th class="num">There</th><th class="num">Missed</th><th class="num">Told us</th><th class="num">Rate</th></tr></thead><tbody>' +
+        a.members.map((m) => "<tr><td>" + esc(m.name) + (m.current ? "" : ' <span class="badge muted">left</span>') + '</td><td class="num">' + m.attended +
+          '</td><td class="num">' + m.missed + '</td><td class="num">' + m.told + '</td><td class="num">' +
+          (m.rate === null ? "—" : (m.rate < 75 ? '<b class="warn-text">' + m.rate + "%</b>" : m.rate + "%")) + "</td></tr>").join("") +
+        "</tbody></table></div>";
+    }
+    if (a.recent.length) {
+      html += '<div class="panel" style="margin-top:10px">' + a.recent.map((r) =>
+        '<div class="row"><div class="row-main"><div class="row-title">' + esc(fmtDateTime(r.start)) + "</div>" +
+        '<div class="row-sub">' + r.present + " there" + (r.absent.length ? " · missed: " + esc(r.absent.join(", ")) : " · everyone came") + "</div></div></div>").join("") + "</div>";
+    }
+    return html + '<p class="hint">Missed counts lessons marked as a no-show (they still use a lesson). "Told us" means the student said in advance they could not come. Rates under 75% are highlighted.</p>';
+  }
+
   function openGroupDetails(groupId) {
     const g = groupById(groupId);
     if (!g) return toast("That group no longer exists", "error");
@@ -3113,6 +3137,10 @@ export async function renderTutor(root, user, boot) {
       (full ? '<p class="hint">This group is full (' + g.maxSize + " students at most).</p>" : "") +
       (differ ? '<p class="hint">Students have different numbers of lessons left — that is normal after absences.</p>' : "") +
       '<p class="hint" style="margin-top:12px">Removing a student takes away their future group lessons only. The lessons they have left stay with them.</p>' +
+      '<div class="section-title">Attendance</div>' +
+      '<div class="field" style="max-width:220px"><label for="attDays">Period</label><select id="attDays" data-att-days>' +
+        '<option value="30">Last 30 days</option><option value="90" selected>Last 3 months</option><option value="0">Since the group started</option></select></div>' +
+      '<div data-attendance><p class="hint">Loading…</p></div>' +
       (owner ? '<div class="section-title">Cover</div>' + coverHtml(g, "Nobody is covering. A cover teacher sees this group's students and runs its lessons until the date you choose.") : "");
 
     const modal = openModal({
@@ -3122,6 +3150,18 @@ export async function renderTutor(root, user, boot) {
       cancelLabel: "Close",
       wide: true
     });
+
+    const showAttendance = async (days) => {
+      const box = modal.dialog.querySelector("[data-attendance]");
+      if (!box) return;
+      try {
+        box.innerHTML = attendanceHtml(await api("GET", "/api/groups/" + g.id + "/attendance?days=" + days));
+      } catch (err) {
+        box.innerHTML = '<p class="hint">' + esc(err.message) + "</p>";
+      }
+    };
+    showAttendance(90);
+    modal.dialog.querySelector("[data-att-days]").addEventListener("change", (e) => showAttendance(e.target.value));
 
     modal.dialog.addEventListener("click", async (e) => {
       const add = e.target.closest("[data-add-member]");

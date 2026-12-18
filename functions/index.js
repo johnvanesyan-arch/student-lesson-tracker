@@ -3714,6 +3714,54 @@ app.post("/lessons/:id/absent", wrap(async (req, res) => {
 
 /* links and materials */
 
+// Attendance for one group over the last 30 or 90 days, or since it started (days=0). For the
+// owner and the group's teachers (with running cover). Each member's record of a session counts:
+// done = there, done + noShow = missed (told = they said in advance, or cancelled late), cancelled
+// = the session did not happen for them. Sessions still "scheduled" after they started are unmarked.
+app.get("/groups/:id/attendance", wrap(async (req, res) => {
+  const me = await requireStaff(req, res);
+  if (!me) return;
+  const group = await getGroup(req.params.id);
+  if (!group || !teachesGroup(me, group)) return res.status(404).json({ error: "Group not found." });
+  const days = [30, 90, 0].indexOf(Number(req.query.days)) !== -1 ? Number(req.query.days) : 90;
+  const now = Date.now();
+  const from = days ? now - days * 86400000 : 0;
+  const snap = await db.collection("lessons").where("group", "==", group.id).get();
+  const records = snap.docs.map((d) => Object.assign({ id: d.id }, d.data()))
+    .filter((l) => { const t = toDate(l.start); return t && t.getTime() < now && t.getTime() >= from; });
+  const map = await studentsMap();
+  const memberIds = Array.isArray(group.members) ? group.members : [];
+  const people = {};
+  const person = (id) => (people[id] = people[id] || { id: id, name: (map[id] && map[id].name) || "Former student", current: memberIds.indexOf(id) !== -1,
+    attended: 0, missed: 0, told: 0, unmarked: 0 });
+  memberIds.forEach(person);
+  const sessions = {};
+  for (const l of records) {
+    const t = toDate(l.start).getTime();
+    const s = (sessions[t] = sessions[t] || { start: t, present: [], absent: [], cancelled: 0, unmarked: 0, records: 0 });
+    s.records += 1;
+    const p = person(l.student);
+    if (l.status === "done" && !l.noShow) { p.attended += 1; s.present.push(p.name); }
+    else if (l.status === "done") { p.missed += 1; if (l.absentNotice || l.lateCancel) p.told += 1; s.absent.push(p.name); }
+    else if (l.status === "scheduled") { p.unmarked += 1; s.unmarked += 1; }
+    else s.cancelled += 1;
+  }
+  const list = Object.keys(sessions).map((k) => sessions[k]).sort((a, b) => b.start - a.start);
+  const held = list.filter((x) => x.present.length + x.absent.length > 0);
+  const round1 = (n) => Math.round(n * 10) / 10;
+  const members = Object.keys(people).map((k) => people[k])
+    .filter((p) => p.current || p.attended + p.missed + p.unmarked > 0)
+    .map((p) => Object.assign(p, { rate: p.attended + p.missed ? Math.round((p.attended / (p.attended + p.missed)) * 100) : null }))
+    .sort((a, b) => (a.current === b.current ? a.name.localeCompare(b.name) : a.current ? -1 : 1));
+  res.json({
+    days: days,
+    sessions: { held: held.length, cancelled: list.filter((x) => x.cancelled === x.records).length, unmarked: list.filter((x) => x.unmarked > 0).length },
+    averagePresent: held.length ? round1(held.reduce((n, x) => n + x.present.length, 0) / held.length) : null,
+    members: members,
+    recent: held.slice(0, 8).map((x) => ({ start: new Date(x.start).toISOString(), present: x.present.length, absent: x.absent.sort() }))
+  });
+}));
+
 app.get("/groups/:id/posts", wrap(async (req, res) => {
   const me = await requireStaff(req, res);
   if (!me) return;

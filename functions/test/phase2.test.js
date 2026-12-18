@@ -1270,3 +1270,43 @@ test("phones: hidden from teachers unless the owner turns it on per teacher; own
   await call("owner", "POST", "/tutors/tA/see-phones", { allow: false });
   assert.deepEqual(await phoneOf("tA", "sA"), [false, "", ""]);
 });
+
+/* ---------- group attendance ---------- */
+
+test("group attendance: per student and per session, by period; owner and the group's teachers only", async () => {
+  await db.doc("groups/g").update({ members: ["sA", "sB"] });
+  await db.doc("students/sX").set({ name: "sX", user: "", orgId: "org1", teachers: [], cover: [], teacherIds: [], remaining: 1, slots: [] });
+  const rec = (id, student, daysAgo, status, extra) => db.doc("lessons/" + id).set(Object.assign({ student: student, user: "", orgId: "org1", teacherIds: ["tB"],
+    status: status, start: Timestamp.fromDate(new Date(Math.floor(Date.now() / 3600000) * 3600000 - daysAgo * 86400000)), duration: 60, source: "group", group: "g", groupName: "G",
+    note: "", requestStatus: "" }, extra || {}));
+  await rec("s1a", "sA", 10, "done");
+  await rec("s1b", "sB", 10, "done", { noShow: true, absentNotice: { note: "ill", at: Timestamp.now() } });
+  await rec("s2a", "sA", 5, "done", { noShow: true });
+  await rec("s2b", "sB", 5, "done");
+  await rec("s2x", "sX", 5, "done");      // a student who has since left the group
+  await rec("s3a", "sA", 2, "cancelled");
+  await rec("s3b", "sB", 2, "cancelled");
+  await rec("s4a", "sA", 1, "scheduled");
+  await rec("s4b", "sB", 1, "scheduled");
+  await rec("s5a", "sA", 40, "done");
+
+  const r = await call("tB", "GET", "/groups/g/attendance?days=90");
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(r.body.sessions, { held: 3, cancelled: 1, unmarked: 1 });
+  assert.equal(r.body.averagePresent, 1.3);
+  const m = (id) => { const x = r.body.members.find((p) => p.id === id); return [x.attended, x.missed, x.told, x.rate, x.current]; };
+  assert.deepEqual(m("sA"), [2, 1, 0, 67, true]);
+  assert.deepEqual(m("sB"), [1, 1, 1, 50, true]);
+  assert.deepEqual(m("sX"), [1, 0, 0, 100, false]);
+  assert.deepEqual(r.body.members.map((p) => p.id), ["sA", "sB", "sX"]);
+  assert.deepEqual(r.body.recent[0].absent, ["sA"]);
+  assert.equal(r.body.recent[0].present, 2);
+
+  const r30 = await call("owner", "GET", "/groups/g/attendance?days=30");
+  assert.deepEqual(r30.body.members.find((p) => p.id === "sA").rate, 50);
+  assert.equal(r30.body.sessions.held, 2);
+
+  assert.equal((await call("tA", "GET", "/groups/g/attendance")).status, 404);
+  assert.equal((await call("tX", "GET", "/groups/g/attendance")).status, 404);
+  assert.equal((await call("u1", "GET", "/groups/g/attendance")).status, 403);
+});
