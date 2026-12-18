@@ -5,17 +5,40 @@ import { clearCache } from "./offline-cache.js";
 import { push, enablePush, disablePush, pushHelp } from "./push.js";
 import { installButtonHtml } from "./install.js";
 
-export function headerHtml(user, unread) {
+export function headerHtml(user, unread, extraHtml) {
+  const install = installButtonHtml();
+  const pushBtn = pushButtonHtml();
+  const extra = extraHtml || "";
+  const signOut = '<button class="btn ghost small" data-act="signout">Sign out</button>';
+  // On a wide screen the actions sit in the bar. On a phone only the bell stays there and the
+  // rest moves into a menu, so the bar keeps to one row. The same buttons are in both places;
+  // clicks are handled by data-act, so nothing else needs to know.
   return '<header class="topbar"><div class="topbar-inner">' +
     '<div class="brand"><h1>Lesson App</h1><span class="role">' + esc(user.role === "tutor" ? "Tutor" : user.role === "teacher" ? "Teacher" : "Student") + "</span></div>" +
     '<div class="top-actions">' +
-      installButtonHtml() +
-      pushButtonHtml() +
+      '<span class="hide-sm">' + install + pushBtn + extra + "</span>" +
       '<button class="bell" data-act="bell" aria-label="Notifications">' + bellIcon() +
         '<span class="count"' + (unread ? "" : " hidden") + ">" + unread + "</span></button>" +
-      '<button class="btn ghost small" data-act="signout">Sign out</button>' +
+      '<span class="hide-sm">' + signOut + "</span>" +
+      '<details class="hmenu"><summary class="btn ghost small">Menu</summary>' +
+        '<div class="hmenu-list">' + install + pushBtn + extra + signOut + "</div></details>" +
     "</div></div></header>";
 }
+
+// The header menu and the card menus close after a choice, when something outside it is tapped, and on Escape.
+document.addEventListener("click", (e) => {
+  document.querySelectorAll(".hmenu[open], .cardmenu[open]").forEach((menu) => {
+    if (!menu.contains(e.target) || (e.target.closest && e.target.closest(".hmenu-list [data-act], .cardmenu-list [data-act]"))) menu.removeAttribute("open");
+  });
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  document.querySelectorAll(".hmenu[open], .cardmenu[open]").forEach((menu) => {
+    menu.removeAttribute("open");
+    const summary = menu.querySelector("summary");
+    if (summary) summary.focus();
+  });
+});
 
 // A small bar that shows when the device has no connection.
 export function offlineBarHtml() {
