@@ -175,7 +175,7 @@ export async function renderTutor(root, user, boot) {
     calMonth: monthStart(new Date()), calDay: "", calView: "calendar", calLessons: [],
     weekStart: mondayOf(new Date()), weekLessons: [],
     reportMonth: monthStart(new Date()), reportLessons: [], pay: null,
-    payments: [], moneyLoaded: false, staff: [], staffLoaded: false, currency: "AED", timezone: "", packageStarts: {}, referrals: [], unmarked: [], unmarkedLoaded: false, cacheUsed: false, archivedView: { students: false, groups: false },
+    payments: [], moneyLoaded: false, staff: [], staffLoaded: false, currency: "AED", lateCancelHours: 12, timezone: "", packageStarts: {}, referrals: [], unmarked: [], unmarkedLoaded: false, cacheUsed: false, archivedView: { students: false, groups: false },
     groups: [], groupsLoaded: false, scope: loadScope(),
     attn: "", studentFilter: "all", studentView: readStudentView()
   };
@@ -300,6 +300,7 @@ export async function renderTutor(root, user, boot) {
       const res = await api("GET", "/api/settings");
       state.currency = res.currency || "AED";
       state.timezone = res.timezone || "";
+      if (typeof res.lateCancelHours === "number") state.lateCancelHours = res.lateCancelHours;
       sendTimezone();
       render();
     } catch (e) {
@@ -1016,6 +1017,7 @@ export async function renderTutor(root, user, boot) {
   }
 
   function statusBadge(lesson) {
+    if (lesson.status === "done" && lesson.lateCancel) return '<span class="badge soon">Late cancel</span>';
     if (lesson.status === "done" && lesson.noShow) return '<span class="badge soon">No-show</span>';
     if (lesson.status === "done") return '<span class="badge ok">Done</span>';
     if (lesson.status === "cancelled") return '<span class="badge muted">Cancelled</span>';
@@ -1030,7 +1032,7 @@ export async function renderTutor(root, user, boot) {
 
   function requestBadge(lesson) {
     if (lesson.requestStatus === "pending") {
-      const what = lesson.requestType === "cancel" ? "cancel" : "move to " + fmtDateTime(lesson.requestStart);
+      const what = lesson.requestType === "cancel" ? (lesson.requestLate ? "cancel (late)" : "cancel") : "move to " + fmtDateTime(lesson.requestStart);
       return '<span class="badge pending">Request: ' + esc(what) + "</span>";
     }
     if (lesson.requestStatus === "declined") return '<span class="badge muted">Request declined</span>';
@@ -1453,7 +1455,7 @@ export async function renderTutor(root, user, boot) {
   function payLinesHtml(t) {
     if (!t.lines.length) return '<p class="hint">No paid lessons this month.</p>';
     return '<table class="log"><thead><tr><th>Date</th><th>Lesson</th><th class="num">Time</th><th class="num">Pay</th></tr></thead><tbody>' +
-      t.lines.map((l) => "<tr><td>" + esc(fmtDate(new Date(l.date))) + "</td><td>" + esc(l.name) + (l.group ? " (group)" : "") + (l.noShow ? " (no-show)" : "") +
+      t.lines.map((l) => "<tr><td>" + esc(fmtDate(new Date(l.date))) + "</td><td>" + esc(l.name) + (l.group ? " (group)" : "") + (l.lateCancel ? " (late cancel)" : l.noShow ? " (no-show)" : "") +
         '</td><td class="num">' + l.minutes + " min</td><td class=\"num\">" + (l.amount === null ? "no rate" : esc(payMoney(l.amount))) + "</td></tr>").join("") +
       "</tbody></table>";
   }
@@ -1597,12 +1599,13 @@ export async function renderTutor(root, user, boot) {
         name: s.name,
         groups: groupsOf(s.id).map((g) => g.name).join(", "),
         done: mine.filter((l) => l.status === "done" && !l.noShow).length,
-        noShow: mine.filter((l) => l.status === "done" && l.noShow).length,
+        noShow: mine.filter((l) => l.status === "done" && l.noShow && !l.lateCancel).length,
+        late: mine.filter((l) => l.status === "done" && l.lateCancel).length,
         cancelled: mine.filter((l) => l.status === "cancelled").length,
         scheduled: mine.filter((l) => l.status === "scheduled").length,
         missed: mine.filter((l) => l.status === "scheduled" && toDate(l.start) && toDate(l.start).getTime() < Date.now()).length
       };
-    }).filter((r) => r.done || r.noShow || r.cancelled || r.scheduled || r.missed).sort((a, b) => a.name.localeCompare(b.name));
+    }).filter((r) => r.done || r.noShow || r.late || r.cancelled || r.scheduled || r.missed).sort((a, b) => a.name.localeCompare(b.name));
     const totalDone = rows.reduce((n, r) => n + r.done, 0);
     const totalCancelled = rows.reduce((n, r) => n + r.cancelled, 0);
 
@@ -1641,8 +1644,8 @@ export async function renderTutor(root, user, boot) {
 
     html += '<div class="section-head" style="margin-top:8px"><h2>Lessons in ' + esc(monthLabel(month)) + "</h2></div>";
     html += rows.length
-      ? '<div class="panel"><table class="log"><thead><tr><th>Student</th><th>Group</th><th class="num">Taught</th><th class="num">No-show</th><th class="num">Cancelled</th><th class="num">Not marked</th><th class="num">Still scheduled</th></tr></thead><tbody>' +
-        rows.map((r) => "<tr><td>" + esc(r.name) + "</td><td>" + esc(r.groups) + '</td><td class="num">' + r.done + '</td><td class="num">' + r.noShow + '</td><td class="num">' + r.cancelled + '</td><td class="num">' + r.missed + '</td><td class="num">' + r.scheduled + "</td></tr>").join("") +
+      ? '<div class="panel"><table class="log"><thead><tr><th>Student</th><th>Group</th><th class="num">Taught</th><th class="num">No-show</th><th class="num">Late cancel</th><th class="num">Cancelled</th><th class="num">Not marked</th><th class="num">Still scheduled</th></tr></thead><tbody>' +
+        rows.map((r) => "<tr><td>" + esc(r.name) + "</td><td>" + esc(r.groups) + '</td><td class="num">' + r.done + '</td><td class="num">' + r.noShow + '</td><td class="num">' + r.late + '</td><td class="num">' + r.cancelled + '</td><td class="num">' + r.missed + '</td><td class="num">' + r.scheduled + "</td></tr>").join("") +
         "</tbody></table></div>"
       : '<div class="empty"><p>No lessons in this month.</p></div>';
 
@@ -1701,7 +1704,7 @@ export async function renderTutor(root, user, boot) {
       data.lessons.forEach((l) => {
         const d = toDate(l.start);
         const from = l.source === "group" ? "group" : l.source === "weekly" ? "weekly times" : "single date";
-        rows.push([d ? isoDay(d) : "", d ? isoTime(d) : "", nameOf(l.student), l.groupName || "", l.duration, l.status === "done" && l.noShow ? "no-show" : l.status, from, l.note || ""]);
+        rows.push([d ? isoDay(d) : "", d ? isoTime(d) : "", nameOf(l.student), l.groupName || "", l.duration, l.status === "done" && l.lateCancel ? "late-cancel" : l.status === "done" && l.noShow ? "no-show" : l.status, from, l.note || ""]);
       });
       downloadCsv("lessons.csv", rows);
     }
@@ -1727,12 +1730,16 @@ export async function renderTutor(root, user, boot) {
     } else {
       html += '<div class="panel">' + pending.map((lesson) => {
         const s = studentOf(lesson);
-        const what = lesson.requestType === "cancel" ? "Cancel this lesson" : "Move to " + fmtDateTime(lesson.requestStart);
+        const late = lesson.requestType === "cancel" && lesson.requestLate;
+        const what = lesson.requestType === "cancel"
+          ? (late ? "Cancel this lesson — asked less than " + state.lateCancelHours + " h before, so it counts as used" : "Cancel this lesson")
+          : "Move to " + fmtDateTime(lesson.requestStart);
         return '<div class="row"><div class="row-main"><div class="row-title">' + esc(s ? s.name : "Student") + "</div>" +
           '<div class="row-sub">Currently ' + esc(fmtDateTime(lesson.start)) + " \u00b7 " + esc(what) +
           (lesson.requestNote ? " \u00b7 \u201c" + esc(lesson.requestNote) + "\u201d" : "") + "</div></div>" +
           '<div class="row-actions">' + (!mayAct(lesson) ? '<span class="badge muted">For their teacher</span>' :
-            '<button class="btn small primary" data-act="approve" data-id="' + lesson.id + '">Approve</button>' +
+            '<button class="btn small primary" data-act="approve" data-id="' + lesson.id + '">' + (late ? "Approve (counts)" : "Approve") + "</button>" +
+            (late ? '<button class="btn small ghost" data-act="approve-waive" data-id="' + lesson.id + '">Waive: keep credit</button>' : "") +
             '<button class="btn small ghost" data-act="decline" data-id="' + lesson.id + '">Decline</button>') +
           "</div></div>";
       }).join("") + "</div>";
@@ -2645,6 +2652,10 @@ export async function renderTutor(root, user, boot) {
       '<div class="section-title">Money</div>' +
       field("setCurrency", "Currency shown next to prices", "text", state.currency, 'maxlength="8"') +
       '<div class="btn-row" style="margin-bottom:4px"><button type="button" class="btn small" data-save-currency>Save currency</button></div>' +
+      '<div class="section-title">Late cancellation</div>' +
+      field("setLate", "Hours before a lesson (0 turns it off)", "number", state.lateCancelHours, 'min="0" max="168" step="1"') +
+      '<p class="hint" style="margin-top:-4px">A student who asks to cancel an individual lesson later than this uses the lesson up when you approve, unless you waive it. Group lessons cannot be cancelled by a student.</p>' +
+      '<div class="btn-row" style="margin-bottom:4px"><button type="button" class="btn small" data-save-late>Save</button></div>' +
       '<div class="section-title">Staff accounts</div>' +
       '<p class="hint" style="margin-bottom:10px">Each teacher sees only their own students. Choose a student\'s teachers in the student form, and a group\'s teacher in the group form.</p>' +
       '<div class="panel" style="margin-bottom:12px">' +
@@ -2663,6 +2674,19 @@ export async function renderTutor(root, user, boot) {
     const modal = openModal({ title: "Settings", body: body, cancelLabel: "Close", wide: true });
     modal.dialog.addEventListener("click", async (e) => {
       const save = e.target.closest("[data-save-currency]");
+      const saveLate = e.target.closest("[data-save-late]");
+      if (saveLate) {
+        saveLate.disabled = true;
+        try {
+          const res = await api("POST", "/api/settings/late-cancel", { hours: Number(modal.form.querySelector("#setLate").value) });
+          state.lateCancelHours = res.lateCancelHours;
+          toast(res.lateCancelHours ? "Late cancellation: " + res.lateCancelHours + " hours" : "Late cancellation rule turned off");
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        saveLate.disabled = false;
+        return;
+      }
       const add = e.target.closest("[data-add-tutor]");
       const remove = e.target.closest("[data-remove-tutor]");
       const coverBtn = e.target.closest("[data-cover-teacher]");
@@ -3197,15 +3221,16 @@ export async function renderTutor(root, user, boot) {
       } catch (err) {
         toast(err.message, "error");
       }
-    } else if (act === "approve" || act === "decline") {
+    } else if (act === "approve" || act === "decline" || act === "approve-waive") {
       btn.disabled = true;
       try {
-        const decided = await sendWithClash((allowClash) => api("POST", "/api/lessons/" + id + "/decision", { approve: act === "approve", allowClash: allowClash }));
+        const decided = await sendWithClash((allowClash) => api("POST", "/api/lessons/" + id + "/decision",
+          { approve: act !== "decline", waive: act === "approve-waive", allowClash: allowClash }));
         if (!decided) {
           btn.disabled = false;
           return;
         }
-        toast(act === "approve" ? "Request approved" : "Request declined");
+        toast(act === "decline" ? "Request declined" : decided.late ? "Late cancellation recorded: the lesson counts" : act === "approve-waive" ? "Cancelled; the student keeps the credit" : "Request approved");
         load();
       } catch (err) {
         toast(err.message, "error");

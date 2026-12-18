@@ -883,3 +883,82 @@ test("no-show: stored as done with noShow, uses a lesson, is paid, can be undone
   assert.equal(l.taughtBy, undefined);
   assert.equal((await get("students/sA")).remaining, before);
 });
+
+/* ---------- late cancellation ---------- */
+
+test("late cancellation: setting, owner only; default 12 hours", async () => {
+  assert.equal((await call("u1", "GET", "/settings")).body.lateCancelHours, 12);
+  assert.equal((await call("tA", "POST", "/settings/late-cancel", { hours: 24 })).status, 403);
+  assert.equal((await call("owner", "POST", "/settings/late-cancel", { hours: -1 })).status, 400);
+  assert.equal((await call("owner", "POST", "/settings/late-cancel", { hours: 2.5 })).status, 400);
+  assert.equal((await call("owner", "POST", "/settings/late-cancel", { hours: 24 })).status, 200);
+  assert.equal((await call("u1", "GET", "/settings")).body.lateCancelHours, 24);
+});
+
+test("late cancellation: approved late request uses the lesson and pays the teacher; waive keeps the credit", async () => {
+  await call("owner", "POST", "/settings/late-cancel", { hours: 72 }); // lA_own is 48 h away: late
+  const before = (await get("students/sA")).remaining;
+  let r = await call("u1", "POST", "/lessons/lA_own/request", { type: "cancel", note: "sick" });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal((await get("lessons/lA_own")).requestLate, true);
+  const staffNote = (await db.collection("notifications").where("user", "==", "tA").get()).docs.map((d) => d.data().title);
+  assert.ok(staffNote.some((t) => /cancel a lesson late/.test(t)), JSON.stringify(staffNote));
+
+  r = await call("tA", "POST", "/lessons/lA_own/decision", { approve: true });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.late, true);
+  const l = await get("lessons/lA_own");
+  assert.equal(l.status, "done");
+  assert.equal(l.noShow, true);
+  assert.equal(l.lateCancel, true);
+  assert.equal(l.taughtBy, "tA");
+  assert.equal(l.requestStatus, "approved");
+  assert.equal((await get("students/sA")).remaining, before - 1);
+  const told = (await db.collection("notifications").where("user", "==", "u1").get()).docs.map((d) => d.data().title);
+  assert.ok(told.indexOf("Your cancellation was approved") !== -1);
+  // Undo gives it back and clears the marks.
+  assert.equal((await call("owner", "POST", "/lessons/lA_own/undo-done")).status, 200);
+  assert.equal((await get("lessons/lA_own")).lateCancel, undefined);
+  assert.equal((await get("students/sA")).remaining, before);
+
+  // Waive: cancelled, credit kept.
+  assert.equal((await call("u1", "POST", "/lessons/lA_own/request", { type: "cancel" })).status, 200);
+  r = await call("owner", "POST", "/lessons/lA_own/decision", { approve: true, waive: true });
+  assert.equal(r.status, 200);
+  assert.equal((await get("lessons/lA_own")).status, "cancelled");
+  assert.equal((await get("lessons/lA_own")).lateWaived, true);
+  assert.equal((await get("students/sA")).remaining, before);
+});
+
+test("late cancellation: in time or rule off means a normal cancel; no lessons left is refused", async () => {
+  await call("owner", "POST", "/settings/late-cancel", { hours: 12 }); // 48 h away: in time
+  assert.equal((await call("u1", "POST", "/lessons/lA_own/request", { type: "cancel" })).status, 200);
+  assert.equal((await get("lessons/lA_own")).requestLate, false);
+  assert.equal((await call("u1", "POST", "/lessons/lA_own/withdraw")).status, 200);
+  await call("owner", "POST", "/settings/late-cancel", { hours: 0 });
+  assert.equal((await call("u1", "POST", "/lessons/lA_own/request", { type: "cancel" })).status, 200);
+  assert.equal((await get("lessons/lA_own")).requestLate, false);
+  assert.equal((await call("owner", "POST", "/lessons/lA_own/decision", { approve: true })).status, 200);
+  assert.equal((await get("lessons/lA_own")).status, "cancelled");
+
+  // Late with an empty package: refused, nothing changes.
+  await call("owner", "POST", "/settings/late-cancel", { hours: 72 });
+  await db.doc("lessons/lA_own").update({ status: "scheduled", requestStatus: "" });
+  await db.doc("students/sA").update({ remaining: 0 });
+  assert.equal((await call("u1", "POST", "/lessons/lA_own/request", { type: "cancel" })).status, 200);
+  const r = await call("owner", "POST", "/lessons/lA_own/decision", { approve: true });
+  assert.equal(r.status, 400);
+  assert.match(r.body.error, /Waive/);
+  assert.equal((await get("lessons/lA_own")).status, "scheduled");
+  assert.equal((await get("lessons/lA_own")).requestStatus, "pending");
+});
+
+test("group: 'Done for all' records members who said they cannot attend as no-shows", async () => {
+  const start = (await get("lessons/lA_group")).start.toDate().toISOString();
+  assert.equal((await call("u1", "POST", "/lessons/lA_group/absent", { note: "away" })).status, 200);
+  assert.equal((await call("u1", "POST", "/lessons/lA_group/request", { type: "cancel" })).status, 400); // groups cannot be cancelled
+  assert.equal((await call("tB", "POST", "/group-lessons/done", { groupId: "g", start: start })).status, 200);
+  const l = await get("lessons/lA_group");
+  assert.equal(l.status, "done");
+  assert.equal(l.noShow, true);
+});

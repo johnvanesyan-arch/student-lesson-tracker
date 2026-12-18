@@ -121,10 +121,18 @@ async function appTimezone() {
   }
 }
 
+// Late-cancellation cut-off in hours: a student cancelling later than this before an
+// individual lesson uses the lesson up. 0 turns the rule off.
+const DEFAULT_LATE_CANCEL_HOURS = 12;
+function lateCancelHours(data) {
+  const h = data && data.lateCancelHours;
+  return typeof h === "number" && h >= 0 && h <= 168 ? h : DEFAULT_LATE_CANCEL_HOURS;
+}
+
 async function appSettings() {
   const snap = await db.collection("config").doc("app").get();
   const data = snap.exists ? snap.data() : {};
-  return { timezone: await appTimezone(), currency: cleanText(data.currency, 8) || DEFAULT_CURRENCY };
+  return { timezone: await appTimezone(), currency: cleanText(data.currency, 8) || DEFAULT_CURRENCY, lateCancelHours: lateCancelHours(data) };
 }
 
 // null = no price given, ok:false = not a usable number.
@@ -1796,7 +1804,7 @@ async function undoLessonDone(lesson, student, timeZone) {
     const counted = !!l.alreadyCounted;
     const before = Number(s.remaining || 0);
     const remaining = counted ? before : before + 1;
-    tx.update(lessonRef, { status: "scheduled", markedByDay: null, taughtBy: FieldValue.delete(), noShow: FieldValue.delete(), updatedAt: TS.now() });
+    tx.update(lessonRef, { status: "scheduled", markedByDay: null, taughtBy: FieldValue.delete(), noShow: FieldValue.delete(), lateCancel: FieldValue.delete(), updatedAt: TS.now() });
     if (!counted) tx.update(studentRef, { remaining: remaining, updatedAt: TS.now() });
     const note = (l.groupName ? "Group lesson on " : "Lesson on ") + whenText(l.start, timeZone) +
       (counted ? " (already counted in the package)" : "") + " put back";
@@ -1877,11 +1885,12 @@ async function markLessonDone(lesson, student, timeZone, marker, taughtBy, noSho
     if (lessonRef) {
       const change = { status: "done", requestStatus: "", taughtBy: taughtBy || "", updatedAt: TS.now() };
       if (noShow) change.noShow = true;
+      if (noShow === "late") change.lateCancel = true;
       if (marker) change.markedByDay = marker;
       tx.update(lessonRef, change);
     }
     if (!counted) tx.update(studentRef, { remaining: remaining, updatedAt: TS.now() });
-    const note = (noShow ? "No-show: " : "") + (l
+    const note = (noShow === "late" ? "Late cancellation: " : noShow ? "No-show: " : "") + (l
       ? (l.groupName ? "Group lesson on " : "Lesson on ") + whenText(l.start, timeZone) + (counted ? " (already counted in the package)" : "")
       : "Lesson taken");
     tx.set(historyRef, historyData(student.id, s, "lesson", counted ? 0 : -1, remaining, note));
@@ -1892,8 +1901,10 @@ async function markLessonDone(lesson, student, timeZone, marker, taughtBy, noSho
   if (student.user) {
     await notifyUser(student.user, {
       type: "schedule",
-      title: noShow ? "Missed lesson recorded" : "Lesson marked done",
-      body: (noShow ? "You were marked absent" + (lesson && lesson.start ? " for " + whenText(lesson.start, timeZone) : "") + ", so the lesson counts. " : "") +
+      title: noShow === "late" ? "Your cancellation was approved" : noShow ? "Missed lesson recorded" : "Lesson marked done",
+      body: (noShow === "late"
+        ? "The lesson on " + whenText(lesson.start, timeZone) + " was cancelled too close to its start, so it counts as a used lesson. "
+        : noShow ? "You were marked absent" + (lesson && lesson.start ? " for " + whenText(lesson.start, timeZone) : "") + ", so the lesson counts. " : "") +
         (counted ? "Your tutor recorded an earlier lesson." : "You have " + lessonsLeft(remaining) + " left.")
     });
   }
@@ -2555,9 +2566,11 @@ app.patch("/lessons/:id", wrap(async (req, res) => {
       if (chosen !== undefined) change.taughtBy = chosen;
       else if (current.status !== "done") change.taughtBy = fallbackTeacher;
       if (req.body.noShow !== undefined) change.noShow = req.body.noShow === true ? true : FieldValue.delete();
+      if (req.body.noShow === false) change.lateCancel = FieldValue.delete();
     } else if (current.status === "done") {
       change.taughtBy = FieldValue.delete();
       change.noShow = FieldValue.delete();
+      change.lateCancel = FieldValue.delete();
     }
     tx.update(lessonRef, change);
 
@@ -2644,6 +2657,9 @@ app.post("/lessons/:id/request", wrap(async (req, res) => {
 
   const type = req.body.type === "cancel" ? "cancel" : "reschedule";
   const patch = { requestType: type, requestNote: cleanText(req.body.note, 300), requestStatus: "pending", updatedAt: TS.now() };
+  // A cancellation asked for inside the cut-off counts as a used lesson when approved (unless waived).
+  const cutoff = (await appSettings()).lateCancelHours;
+  patch.requestLate = type === "cancel" && cutoff > 0 && toDate(lesson.start).getTime() - Date.now() < cutoff * 3600000;
   if (type === "reschedule") {
     const start = toDate(req.body.start);
     if (!start) return res.status(400).json({ error: "Choose the new date and time." });
@@ -2659,8 +2675,8 @@ app.post("/lessons/:id/request", wrap(async (req, res) => {
   const busy = type === "reschedule" ? await lessonClash(toDate(patch.requestStart), lesson.student, studentTeachers(student)) : [];
   await notifyStaff(student, {
     type: "request",
-    title: who + (type === "cancel" ? " asked to cancel a lesson" : " asked to move a lesson"),
-    body: whenText(lesson.start, timeZone) +
+    title: who + (type === "cancel" ? (patch.requestLate ? " asked to cancel a lesson late" : " asked to cancel a lesson") : " asked to move a lesson"),
+    body: whenText(lesson.start, timeZone) + (patch.requestLate ? " (less than " + cutoff + " hours before: it counts as used if you approve)" : "") +
       (type === "reschedule" && patch.requestStart ? " → " + whenText(patch.requestStart, timeZone) : "") +
       (busy.length ? " (clashes with " + busy.join(", ") + ")" : "") +
       (patch.requestNote ? " — " + patch.requestNote : "")
@@ -2681,7 +2697,7 @@ app.post("/lessons/:id/withdraw", wrap(async (req, res) => {
   if (lesson.requestStatus !== "pending") return res.status(400).json({ error: "There is no open request for this lesson." });
 
   await db.collection("lessons").doc(lesson.id).update({
-    requestType: "", requestStart: null, requestNote: "", requestStatus: "", updatedAt: TS.now()
+    requestType: "", requestStart: null, requestNote: "", requestStatus: "", requestLate: false, updatedAt: TS.now()
   });
 
   await notifyStaff(student, {
@@ -2710,7 +2726,25 @@ app.post("/lessons/:id/decision", wrap(async (req, res) => {
   }
   const student = await getStudent(lesson.student);
   const target = lesson.user || (student && student.user);
+
+  // A late cancellation that is approved and not waived: recorded as used (done, no-show,
+  // late) instead of cancelled. markLessonDone tells the student.
+  if (approve && lesson.requestType === "cancel" && lesson.requestLate && req.body.waive !== true) {
+    if (!student) return res.status(404).json({ error: "Student not found." });
+    const timeZone = await appTimezone();
+    try {
+      await markLessonDone(lesson, student, timeZone, undefined, await lessonTeacher(me, lesson, student), "late");
+    } catch (e) {
+      if (e instanceof Refused && e.code === "no-lessons") {
+        return res.status(400).json({ error: student.name + " has no lessons left to use. Waive it, or add a package first." });
+      }
+      throw e;
+    }
+    await db.collection("lessons").doc(lesson.id).update({ requestStatus: "approved", updatedAt: TS.now() });
+    return res.json({ lesson: serialize(await db.collection("lessons").doc(lesson.id).get()), late: true });
+  }
   const patch = { requestStatus: approve ? "approved" : "declined", updatedAt: TS.now() };
+  if (approve && lesson.requestLate) patch.lateWaived = true;
   if (approve && lesson.requestType === "reschedule" && lesson.requestStart) patch.start = lesson.requestStart;
   if (approve && lesson.requestType === "cancel") patch.status = "cancelled";
   await db.collection("lessons").doc(lesson.id).update(patch);
@@ -3164,7 +3198,8 @@ app.post("/group-lessons/done", wrap(async (req, res) => {
     // and a lesson is left. It also leaves a lesson that was already counted in the
     // package at the same count, as a single lesson does.
     try {
-      await markLessonDone(lesson, student, timeZone, undefined, taughtBy);
+      // A member who said they cannot attend missed it: recorded as a no-show (it still counts).
+      await markLessonDone(lesson, student, timeZone, undefined, taughtBy, !!lesson.absentNotice);
     } catch (e) {
       if (!(e instanceof Refused)) throw e;
       if (e.code === "no-lessons") skipped.push(student.name);
@@ -3634,6 +3669,16 @@ app.get("/settings", wrap(async (req, res) => {
   res.json(await appSettings());
 }));
 
+app.post("/settings/late-cancel", wrap(async (req, res) => {
+  if (!(await requireTutor(req, res))) return;
+  const hours = Number(req.body.hours);
+  if (!Number.isInteger(hours) || hours < 0 || hours > 168) {
+    return res.status(400).json({ error: "Enter a whole number of hours from 0 to 168 (0 turns the rule off)." });
+  }
+  await db.collection("config").doc("app").set({ lateCancelHours: hours, updatedAt: TS.now() }, { merge: true });
+  res.json({ ok: true, lateCancelHours: hours });
+}));
+
 app.post("/settings/currency", wrap(async (req, res) => {
   if (!(await requireTutor(req, res))) return;
   const currency = cleanText(req.body.currency, 8);
@@ -3810,7 +3855,7 @@ app.get("/pay", wrap(async (req, res) => {
       sessions[key].lessonIds.push(l.id);
     } else {
       const st = map[l.student];
-      items.push({ group: false, noShow: !!l.noShow, start: start, minutes: Number(l.duration) || 60, name: st ? st.name : "Student",
+      items.push({ group: false, noShow: !!l.noShow, lateCancel: !!l.lateCancel, start: start, minutes: Number(l.duration) || 60, name: st ? st.name : "Student",
         who: who, fallback: legacyTeacher(st, ownerUidOf(staffSnap, me)), lessonIds: [l.id], studentId: l.student });
     }
   }
@@ -3837,7 +3882,7 @@ app.get("/pay", wrap(async (req, res) => {
     if (it.group) r.groupLessons += 1; else r.lessons += 1;
     r.minutes += it.minutes;
     if (amount === null) r.unpriced += 1; else r.amount = Math.round((r.amount + amount) * 100) / 100;
-    r.lines.push({ date: iso(it.start), name: it.name, group: it.group, noShow: !!it.noShow, minutes: it.minutes, rate: rate, amount: amount, lessonIds: it.lessonIds });
+    r.lines.push({ date: iso(it.start), name: it.name, group: it.group, noShow: !!it.noShow, lateCancel: !!it.lateCancel, minutes: it.minutes, rate: rate, amount: amount, lessonIds: it.lessonIds });
   }
   // A teacher with nothing this month still sees their own line.
   if (!owner && !rows[me.uid] && staff[me.uid]) {

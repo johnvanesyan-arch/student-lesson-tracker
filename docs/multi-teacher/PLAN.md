@@ -772,3 +772,12 @@ and pay all treat it as done. A "No-show" button sits next to every Done button 
 each group member); `lesson-done` takes `noShow: true`; the lesson form has "no-show" as a status; undo
 or any status other than done removes it. The student sees "Missed (counted)" and a notice. The monthly
 report gets a No-show column, and "Missed" is renamed "Not marked" (lessons past and never marked).
+
+**Late cancellation (18 Dec 2026).** Decided: cut-off 12 hours (Settings, 0 = off, `config/app.lateCancelHours`).
+A student's cancel request inside the cut-off is stored with `requestLate: true`; the student is warned in
+the form. Approving it records the lesson as done with `noShow` and `lateCancel` (lesson used, teacher paid,
+"Late cancel" label); "Waive: keep credit" cancels it as before (`lateWaived: true`). An empty package
+refuses the late approval and suggests waiving. Groups: students cannot cancel; "I can't attend" now says
+the lesson still counts, and "Done for all" records those members as no-shows. A whole-group move keeps
+everyone's credit (unchanged). Not covered: a late *move* request, and staff cancelling directly (staff
+choose: Cancel keeps the credit, No-show uses it).
