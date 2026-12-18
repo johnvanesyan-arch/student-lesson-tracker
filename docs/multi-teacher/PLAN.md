@@ -790,3 +790,12 @@ not. Free packages are ignored; a student with no priced package counts as 0 and
 earned − teacher pay, overall and per teacher (by who taught). Cash in = packages marked paid that month,
 shown alongside because it can cover other months. Limits: an estimate, not accounting; owner's own
 lessons show pay 0 unless the owner sets a rate for themself.
+
+**Recording teacher pay (18 Dec 2026).** Owner records a month as paid per teacher (Money → Teacher pay →
+open a teacher → Record payment: amount, prefilled with the month's pay and editable, plus an optional
+note). Stored server-only in `payouts/{uid}_{YYYY-MM}` (`amount`, `note`, `paidAt`, `paidBy`, `orgId`; no
+client rules, so clients cannot read it directly). `POST /pay/paid` records or replaces it and notifies the
+teacher; `POST /pay/unpaid` removes it; both owner only and org-checked. `GET /pay` attaches `payout` to
+each row (a teacher gets only their own). The month is not locked: lessons marked afterwards change the
+amount, and the screen shows "Paid X · Y more due". "Download pay" (owner: everyone; teacher: "Download
+my pay") gives one CSV row per paid lesson, then each teacher's total and the recorded payment.

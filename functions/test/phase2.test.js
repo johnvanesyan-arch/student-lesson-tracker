@@ -1010,3 +1010,66 @@ test("profit: lessons valued at the latest paid-for package price, minus teacher
   assert.equal(t.body.profit, null);
   assert.equal(t.body.teachers[0].earned, undefined);
 });
+
+/* ---------- recording teacher pay ---------- */
+
+test("payouts: owner records a month as paid; teacher sees only their own; difference shows; undo; checks", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  const now = new Date();
+  const month = now.getUTCFullYear() + "-" + String(now.getUTCMonth() + 1).padStart(2, "0");
+  const day = (d) => Timestamp.fromDate(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), d, 10)));
+  await db.doc("lessons/lA_own").update({ start: day(11) });
+  await db.doc("lessons/lB").update({ start: day(12) });
+  await call("owner", "POST", "/tutors/tA/pay", { rate: 60 });
+  await call("owner", "POST", "/tutors/tB/pay", { rate: 50 });
+  assert.equal((await call("tA", "POST", "/students/sA/lesson-done", { lessonId: "lA_own" })).status, 200);
+
+  // Only the owner, only a real month, only staff of this school, a real amount.
+  assert.equal((await call("tA", "POST", "/pay/paid", { uid: "tA", month: month, amount: 60 })).status, 403);
+  assert.equal((await call("owner", "POST", "/pay/paid", { uid: "tA", month: "2026-13", amount: 60 })).status, 400);
+  assert.equal((await call("owner", "POST", "/pay/paid", { uid: "tX", month: month, amount: 60 })).status, 404);
+  assert.equal((await call("owner", "POST", "/pay/paid", { uid: "tA", month: month, amount: -5 })).status, 400);
+  assert.equal((await call("owner", "POST", "/pay/paid", { uid: "tA", month: month, amount: "" })).status, 400);
+
+  assert.equal((await call("owner", "POST", "/pay/paid", { uid: "tA", month: month, amount: 60, note: "bank" })).status, 200);
+  assert.deepEqual(await recipients("pay"), ["tA"]);
+
+  const o = await call("owner", "GET", "/pay?month=" + month);
+  const rowA = o.body.teachers.find((t) => t.uid === "tA");
+  assert.equal(rowA.amount, 60);
+  assert.equal(rowA.payout.amount, 60);
+  assert.equal(rowA.payout.note, "bank");
+  assert.ok(rowA.payout.paidAt);
+  const rowB = o.body.teachers.find((t) => t.uid === "tB");
+  assert.equal(rowB ? rowB.payout : null, null);
+
+  // A teacher sees their own record, and no one else's.
+  const ta = await call("tA", "GET", "/pay?month=" + month);
+  assert.equal(ta.body.teachers.length, 1);
+  assert.equal(ta.body.teachers[0].payout.amount, 60);
+  await call("owner", "POST", "/pay/paid", { uid: "tB", month: month, amount: 10 });
+  const tb = await call("tB", "GET", "/pay?month=" + month);
+  assert.deepEqual(tb.body.teachers.map((t) => t.uid), ["tB"]);
+  assert.equal(tb.body.teachers[0].payout.amount, 10);
+
+  // A lesson marked after the payment: the record stays, the pay now differs.
+  assert.equal((await call("tB", "POST", "/students/sB/lesson-done", { lessonId: "lB" })).status, 200);
+  const o2 = await call("owner", "GET", "/pay?month=" + month);
+  const b2 = o2.body.teachers.find((t) => t.uid === "tB");
+  assert.deepEqual([b2.amount, b2.payout.amount], [50, 10]);
+
+  // Recording again replaces it; another month is separate; undo removes it.
+  await call("owner", "POST", "/pay/paid", { uid: "tB", month: month, amount: 50 });
+  assert.equal((await db.collection("payouts").where("uid", "==", "tB").get()).size, 1);
+  const other = await call("owner", "GET", "/pay?month=2020-01");
+  assert.equal(other.body.teachers.filter((t) => t.payout).length, 0);
+  assert.equal((await call("tA", "POST", "/pay/unpaid", { uid: "tB", month: month })).status, 403);
+  assert.equal((await call("owner", "POST", "/pay/unpaid", { uid: "tB", month: month })).status, 200);
+  assert.equal((await call("owner", "POST", "/pay/unpaid", { uid: "tB", month: month })).status, 404);
+  const o3 = await call("owner", "GET", "/pay?month=" + month);
+  assert.equal(o3.body.teachers.find((t) => t.uid === "tB").payout, null);
+
+  // Another school's owner cannot undo this school's record.
+  await db.doc("payouts/tA_" + month).update({ orgId: "org2" });
+  assert.equal((await call("owner", "POST", "/pay/unpaid", { uid: "tA", month: month })).status, 404);
+});

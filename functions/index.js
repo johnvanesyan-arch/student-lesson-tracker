@@ -3905,13 +3905,25 @@ app.get("/pay", wrap(async (req, res) => {
     if (amount === null) r.unpriced += 1; else r.amount = Math.round((r.amount + amount) * 100) / 100;
     r.lines.push({ date: iso(it.start), name: it.name, group: it.group, noShow: !!it.noShow, lateCancel: !!it.lateCancel, minutes: it.minutes, rate: rate, amount: amount, lessonIds: it.lessonIds });
   }
-  // A teacher with nothing this month still sees their own line.
-  if (!owner && !rows[me.uid] && staff[me.uid]) {
-    const u = staff[me.uid];
-    rows[me.uid] = { uid: me.uid, name: u.name || "", role: u.role, self: true,
+  const emptyRow = (uid) => {
+    const u = staff[uid];
+    return { uid: uid, name: u.name || u.email || "", role: u.role, self: uid === me.uid,
       payRate: typeof u.payRate === "number" ? u.payRate : null, groupPayRate: typeof u.groupPayRate === "number" ? u.groupPayRate : null,
-      lessons: 0, groupLessons: 0, minutes: 0, amount: 0, unpriced: 0, lines: [] };
-  }
+      lessons: 0, groupLessons: 0, minutes: 0, amount: 0, unpriced: 0, earned: 0, lines: [] };
+  };
+  // A teacher with nothing this month still sees their own line.
+  if (!owner && !rows[me.uid] && staff[me.uid]) rows[me.uid] = emptyRow(me.uid);
+  // What was recorded as paid for this month (a teacher sees only their own).
+  const ym = year + "-" + String(month).padStart(2, "0");
+  const payoutSnap = await db.collection("payouts").where("month", "==", ym).get();
+  payoutSnap.docs.forEach((d) => {
+    const po = d.data();
+    if (!staff[po.uid] || (me.orgId && po.orgId && po.orgId !== me.orgId)) return;
+    if (!rows[po.uid]) rows[po.uid] = emptyRow(po.uid);
+    const at = toDate(po.paidAt);
+    rows[po.uid].payout = { amount: Number(po.amount) || 0, note: po.note || "", paidAt: at ? at.toISOString() : null };
+  });
+  Object.keys(rows).forEach((k) => { if (!rows[k].payout) rows[k].payout = null; });
   const list = Object.keys(rows).map((k) => rows[k]).sort((a, b) => (a.self === b.self ? a.name.localeCompare(b.name) : a.self ? 1 : -1));
   const round = (n) => Math.round(n * 100) / 100;
   let profit = null;
@@ -3927,7 +3939,7 @@ app.get("/pay", wrap(async (req, res) => {
       unpricedLessons: unpricedRecords, byTeacher: byTeacher };
   }
   list.forEach((t) => { delete t.earned; });
-  res.json({ month: year + "-" + String(month).padStart(2, "0"), currency: settings.currency, teachers: list, unassigned: owner ? unassigned : [], profit: profit });
+  res.json({ month: ym, currency: settings.currency, teachers: list, unassigned: owner ? unassigned : [], profit: profit });
 }));
 
 // The owner says who taught lessons that are already paid (done): one lesson, or every
@@ -3949,6 +3961,59 @@ app.post("/pay/taught-by", wrap(async (req, res) => {
   }
   if (!changed) return res.status(400).json({ error: "Only lessons marked done can be given a teacher." });
   res.json({ ok: true, changed: changed });
+}));
+
+// Recording that a teacher was paid for a month: one record per teacher and month, which the
+// owner can record again (a new amount) or undo. It does not lock the month: if a lesson is
+// marked afterwards, the pay screen shows the difference.
+const PAY_MONTH = /^(\d{4})-(0[1-9]|1[0-2])$/;
+function payoutId(uid, month) { return uid + "_" + month; }
+function payMonthLabel(month) {
+  const m = PAY_MONTH.exec(month);
+  return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, 15)).toLocaleString("en-US", { month: "long", year: "numeric", timeZone: "UTC" });
+}
+
+app.post("/pay/paid", wrap(async (req, res) => {
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const month = String(req.body.month || "");
+  if (!PAY_MONTH.test(month)) return res.status(400).json({ error: "Choose a month." });
+  const uid = cleanText(req.body.uid, 60);
+  if (!(await validStaffIds([uid], me.orgId)).length) return res.status(404).json({ error: "Choose a teacher of this school." });
+  const amount = Number(req.body.amount);
+  if (req.body.amount === "" || req.body.amount === null || !isFinite(amount) || amount < 0 || amount > 1000000) {
+    return res.status(400).json({ error: "Enter the amount paid." });
+  }
+  const paid = Math.round(amount * 100) / 100;
+  const note = cleanText(req.body.note, 200);
+  await db.collection("payouts").doc(payoutId(uid, month)).set({
+    uid: uid, month: month, orgId: me.orgId || "", amount: paid, note: note, paidAt: TS.now(), paidBy: me.uid
+  });
+  if (uid !== me.uid) {
+    const settings = await appSettings();
+    await notifyUser(uid, {
+      type: "pay",
+      title: "Pay recorded for " + payMonthLabel(month),
+      body: settings.currency + " " + paid + (note ? " · " + note : ""),
+      dedupeKey: "payout:" + uid + ":" + month + ":" + paid + ":" + Date.now(),
+      link: "/"
+    });
+  }
+  res.json({ ok: true });
+}));
+
+app.post("/pay/unpaid", wrap(async (req, res) => {
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const month = String(req.body.month || "");
+  if (!PAY_MONTH.test(month)) return res.status(400).json({ error: "Choose a month." });
+  const uid = cleanText(req.body.uid, 60);
+  if (!uid || uid.indexOf("/") !== -1) return res.status(404).json({ error: "Not found." });
+  const ref = db.collection("payouts").doc(payoutId(uid, month));
+  const snap = await ref.get();
+  if (!snap.exists || (me.orgId && snap.data().orgId && snap.data().orgId !== me.orgId)) return res.status(404).json({ error: "Not found." });
+  await ref.delete();
+  res.json({ ok: true });
 }));
 
 // Per student, the price per lesson of each package that cost something (free packages, such as

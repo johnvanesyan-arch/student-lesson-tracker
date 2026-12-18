@@ -28,7 +28,7 @@ function readStudentView() {
 // and dialog, and their clicks are ignored. The server refuses them in any case.
 const OWNER_ACTS = ["add-student", "edit-student", "package", "adjust", "archive-student", "restore-student",
   "delete-lesson", "skip-date", "restore-date", "toggle-paid", "pay-all", "record-payment", "edit-payment", "export",
-  "add-group", "group-edit", "group-package", "group-delete", "archive-group", "restore-group", "settings", "pay-assign"];
+  "add-group", "group-edit", "group-package", "group-delete", "archive-group", "restore-group", "settings", "pay-assign", "pay-mark", "pay-unmark"];
 const OWNER_ONLY = OWNER_ACTS.map((a) => '[data-act="' + a + '"]')
   .concat(["[data-owner-only]", "[data-delete]", "[data-reset-password]", "[data-invite]", "[data-pay-box]",
     "[data-add-member]", "[data-remove-member]", "[data-delete-group]", "[data-save-call]"]).join(",");
@@ -1460,6 +1460,70 @@ export async function renderTutor(root, user, boot) {
       "</tbody></table>";
   }
 
+  // What was recorded as paid for the month, against what the lessons now come to.
+  function payoutState(t) {
+    const po = t.payout;
+    if (!po) return { paid: false, diff: t.amount };
+    return { paid: true, diff: Math.round((t.amount - po.amount) * 100) / 100, when: po.paidAt ? fmtDate(new Date(po.paidAt)) : "" };
+  }
+
+  function payoutBadge(t) {
+    const st = payoutState(t);
+    if (!st.paid) return t.amount ? ' <span class="badge soon">Not paid</span>' : "";
+    if (st.diff > 0) return ' <span class="badge due">Paid ' + esc(payMoney(t.payout.amount)) + " · " + esc(payMoney(st.diff)) + " more due</span>";
+    if (st.diff < 0) return ' <span class="badge due">Paid ' + esc(payMoney(t.payout.amount)) + " · lessons now " + esc(payMoney(t.amount)) + "</span>";
+    return ' <span class="badge ok">Paid</span>';
+  }
+
+  function payoutLine(t) {
+    const st = payoutState(t);
+    if (!st.paid) return "";
+    return '<p class="hint" style="margin:0 12px 12px">Paid ' + esc(payMoney(t.payout.amount)) + (st.when ? " on " + esc(st.when) : "") +
+      (t.payout.note ? " · " + esc(t.payout.note) : "") +
+      (st.diff > 0 ? ". " + esc(payMoney(st.diff)) + " still due." : st.diff < 0 ? ". The lessons now come to " + esc(payMoney(t.amount)) + "." : ".") + "</p>";
+  }
+
+  function payMonthKey() {
+    const m = state.reportMonth;
+    return m.getFullYear() + "-" + String(m.getMonth() + 1).padStart(2, "0");
+  }
+
+  // One row per paid lesson, then each teacher's total and what was recorded as paid.
+  function downloadPay() {
+    const p = state.pay;
+    if (!p) return;
+    const ym = p.month;
+    const kind = (l) => (l.group ? "group" : l.lateCancel ? "late-cancel" : l.noShow ? "no-show" : "lesson");
+    const rows = [["Month", "Teacher", "Date", "Lesson", "Type", "Minutes", "Rate per hour", "Pay (" + p.currency + ")"]];
+    p.teachers.filter((t) => t.lines.length || t.payout).forEach((t) => {
+      t.lines.forEach((l) => rows.push([ym, t.name, l.date ? isoDay(new Date(l.date)) : "", l.name, kind(l), l.minutes, l.rate === null ? "" : l.rate, l.amount === null ? "no rate" : l.amount]));
+      rows.push([ym, t.name, "", "Total", "total", t.minutes, "", t.amount]);
+      if (t.payout) rows.push([ym, t.name, t.payout.paidAt ? isoDay(new Date(t.payout.paidAt)) : "", t.payout.note || "Recorded as paid", "paid", "", "", t.payout.amount]);
+    });
+    downloadCsv("pay-" + ym + ".csv", rows);
+    toast("Download started");
+  }
+
+  function openMarkPaid(t) {
+    const st = payoutState(t);
+    const modal = openModal({
+      title: (t.payout ? "Update payment to " : "Record payment to ") + t.name,
+      body: '<p class="hint" style="margin-bottom:12px">' + esc(monthLabel(state.reportMonth)) + ": the lessons come to " + esc(payMoney(t.amount)) +
+          (t.unpriced ? ", plus " + t.unpriced + " " + plural(t.unpriced, "lesson", "lessons") + " without a rate" : "") +
+          (t.payout ? ". Already recorded: " + esc(payMoney(t.payout.amount)) + (st.when ? " on " + esc(st.when) : "") : "") +
+          ". " + esc(t.name) + " gets a notification.</p>" +
+        field("poAmount", "Amount paid (" + (state.pay.currency || state.currency) + ")", "number", t.amount, 'min="0" step="0.01" required') +
+        field("poNote", "Note (optional, e.g. bank transfer)", "text", t.payout ? t.payout.note : "", 'maxlength="200"'),
+      submitLabel: "Save",
+      onSubmit: async (form) => {
+        await api("POST", "/api/pay/paid", { uid: t.uid, month: payMonthKey(), amount: form.querySelector("#poAmount").value, note: form.querySelector("#poNote").value });
+        toast("Payment recorded");
+        modal.close();
+        loadReport();
+      }
+    });
+  }
+
   // Owner: every staff member's pay for the month, and lessons nobody is set for.
   // Teacher: their own pay.
   function payHtml() {
@@ -1469,7 +1533,8 @@ export async function renderTutor(root, user, boot) {
     if (!owner) {
       const t = p.teachers[0];
       if (!t) return "";
-      html += '<div class="section-head" style="margin-top:8px"><h2>Your pay</h2></div>';
+      html += '<div class="section-head" style="margin-top:8px"><h2>Your pay</h2>' +
+        (t.lines.length ? '<button class="btn" data-act="pay-download">Download my pay</button>' : "") + "</div>";
       html += '<div class="stats">' +
         stat(t.lessons + t.groupLessons, plural(t.lessons + t.groupLessons, "Paid lesson", "Paid lessons"), "") +
         stat(esc(hoursText(t.minutes)), "Taught", "") +
@@ -1477,19 +1542,29 @@ export async function renderTutor(root, user, boot) {
       html += '<p class="hint">' + (t.payRate === null && t.groupPayRate === null
         ? "Your rate has not been set yet. Ask the owner."
         : "Your rate: " + esc(rateText(t)) + ".") + (t.unpriced ? " " + t.unpriced + " " + plural(t.unpriced, "lesson has", "lessons have") + " no rate yet." : "") + "</p>";
+      const st = payoutState(t);
+      html += st.paid
+        ? '<p class="hint">Paid ' + esc(payMoney(t.payout.amount)) + (st.when ? " on " + esc(st.when) : "") + (t.payout.note ? " · " + esc(t.payout.note) : "") +
+          (st.diff > 0 ? ". " + esc(payMoney(st.diff)) + " still due." : ".") + "</p>"
+        : (t.amount ? '<p class="hint">Not recorded as paid yet.</p>' : "");
       return html + '<div class="panel">' + payLinesHtml(t) + "</div>";
     }
     html += profitHtml(p);
-    html += '<div class="section-head" style="margin-top:24px"><h2>Teacher pay</h2></div>';
-    const staffRows = p.teachers.filter((t) => t.role === "teacher" || t.lines.length);
+    const staffRows = p.teachers.filter((t) => t.role === "teacher" || t.lines.length || t.payout);
+    html += '<div class="section-head" style="margin-top:24px"><h2>Teacher pay</h2>' +
+      (staffRows.some((t) => t.lines.length || t.payout) ? '<button class="btn" data-act="pay-download">Download pay</button>' : "") + "</div>";
     html += staffRows.length
       ? '<div class="panel">' + staffRows.map((t) =>
           '<details class="payrow"><summary><div class="row"><div class="row-main"><div class="row-title">' + esc(t.name) + (t.self ? " (you)" : "") + "</div>" +
           '<div class="row-sub">' + (t.lessons + t.groupLessons) + " " + plural(t.lessons + t.groupLessons, "lesson", "lessons") +
             (t.groupLessons ? " (" + t.groupLessons + " group)" : "") + " · " + esc(hoursText(t.minutes)) + " · " + esc(rateText(t)) + "</div></div>" +
           '<div class="row-actions"><b>' + (t.self && t.payRate === null && t.groupPayRate === null ? "—" : esc(payMoney(t.amount))) + "</b>" +
-            (t.unpriced && !t.self ? ' <span class="badge soon">' + t.unpriced + " without rate</span>" : "") + "</div></div></summary>" +
-          payLinesHtml(t) + "</details>").join("") + "</div>"
+            (t.unpriced && !t.self ? ' <span class="badge soon">' + t.unpriced + " without rate</span>" : "") + (t.self ? "" : payoutBadge(t)) + "</div></div></summary>" +
+          payLinesHtml(t) + (t.self ? "" : payoutLine(t) +
+            '<div class="row-actions" style="margin:0 12px 12px">' +
+            '<button type="button" class="btn small primary" data-act="pay-mark" data-uid="' + esc(t.uid) + '">' + (t.payout ? "Update payment" : "Record payment") + "</button>" +
+            (t.payout ? ' <button type="button" class="btn small" data-act="pay-unmark" data-uid="' + esc(t.uid) + '">Undo payment</button>' : "") + "</div>") +
+          "</details>").join("") + "</div>"
       : '<div class="empty"><p>No teachers yet. Add one in Settings, then set their rates there.</p></div>';
     if (p.unassigned.length) {
       const options = state.staff.map((t) => '<option value="' + esc(t.uid) + '">' + esc((t.name || t.email) + (t.self ? " (you)" : "")) + "</option>").join("");
@@ -3498,6 +3573,22 @@ export async function renderTutor(root, user, boot) {
       }
       render();
       loadWeek();
+    } else if (act === "pay-download") {
+      downloadPay();
+    } else if (act === "pay-mark" || act === "pay-unmark") {
+      const t = state.pay && state.pay.teachers.find((x) => x.uid === btn.getAttribute("data-uid"));
+      if (!t) return;
+      if (act === "pay-mark") return openMarkPaid(t);
+      if (!confirmAction("Undo the payment recorded for " + t.name + " for " + monthLabel(state.reportMonth) + "?")) return;
+      btn.disabled = true;
+      try {
+        await api("POST", "/api/pay/unpaid", { uid: t.uid, month: payMonthKey() });
+        toast("Payment removed");
+        loadReport();
+      } catch (err) {
+        toast(err.message, "error");
+        btn.disabled = false;
+      }
     } else if (act === "pay-assign") {
       const sel = btn.closest(".row").querySelector("select");
       btn.disabled = true;
