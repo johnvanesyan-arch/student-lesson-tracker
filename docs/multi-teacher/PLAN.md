@@ -765,3 +765,10 @@ lesson is paid once per session at a separate group rate.
   their own. Shown in Money (owner, "Teacher pay") and Report (teacher, "Your pay").
 - **Not included:** recording that pay was handed over, and exporting pay. A lesson with no rate at the
   time counts in hours but not in the amount ("without rate").
+
+**Student no-show (18 Dec 2026).** Decided: a no-show uses a lesson from the package. Stored as
+`status: "done"` with `noShow: true`, so package counting, undo, the scheduler, exports of done lessons
+and pay all treat it as done. A "No-show" button sits next to every Done button (individual lessons and
+each group member); `lesson-done` takes `noShow: true`; the lesson form has "no-show" as a status; undo
+or any status other than done removes it. The student sees "Missed (counted)" and a notice. The monthly
+report gets a No-show column, and "Missed" is renamed "Not marked" (lessons past and never marked).

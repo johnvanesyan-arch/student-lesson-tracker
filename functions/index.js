@@ -1796,7 +1796,7 @@ async function undoLessonDone(lesson, student, timeZone) {
     const counted = !!l.alreadyCounted;
     const before = Number(s.remaining || 0);
     const remaining = counted ? before : before + 1;
-    tx.update(lessonRef, { status: "scheduled", markedByDay: null, taughtBy: FieldValue.delete(), updatedAt: TS.now() });
+    tx.update(lessonRef, { status: "scheduled", markedByDay: null, taughtBy: FieldValue.delete(), noShow: FieldValue.delete(), updatedAt: TS.now() });
     if (!counted) tx.update(studentRef, { remaining: remaining, updatedAt: TS.now() });
     const note = (l.groupName ? "Group lesson on " : "Lesson on ") + whenText(l.start, timeZone) +
       (counted ? " (already counted in the package)" : "") + " put back";
@@ -1852,7 +1852,9 @@ async function chosenTeacher(me, value) {
 // left at the moment of writing, both checked inside the transaction. A second tap
 // on "done" is then refused instead of taking a second lesson off the package.
 // Refused codes: "no-lessons" (package empty), "not-scheduled" (already done or cancelled).
-async function markLessonDone(lesson, student, timeZone, marker, taughtBy) {
+// `noShow`: the student did not come. It is stored as done (the package pays for it and the
+// teacher is paid) with noShow: true, so everything that counts done lessons still works.
+async function markLessonDone(lesson, student, timeZone, marker, taughtBy, noShow) {
   const lessonRef = lesson ? db.collection("lessons").doc(lesson.id) : null;
   const studentRef = db.collection("students").doc(student.id);
   const historyRef = db.collection("history").doc();
@@ -1874,13 +1876,14 @@ async function markLessonDone(lesson, student, timeZone, marker, taughtBy) {
     const remaining = counted ? before : before - 1;
     if (lessonRef) {
       const change = { status: "done", requestStatus: "", taughtBy: taughtBy || "", updatedAt: TS.now() };
+      if (noShow) change.noShow = true;
       if (marker) change.markedByDay = marker;
       tx.update(lessonRef, change);
     }
     if (!counted) tx.update(studentRef, { remaining: remaining, updatedAt: TS.now() });
-    const note = l
+    const note = (noShow ? "No-show: " : "") + (l
       ? (l.groupName ? "Group lesson on " : "Lesson on ") + whenText(l.start, timeZone) + (counted ? " (already counted in the package)" : "")
-      : "Lesson taken";
+      : "Lesson taken");
     tx.set(historyRef, historyData(student.id, s, "lesson", counted ? 0 : -1, remaining, note));
     return { remaining: remaining, counted: counted };
   });
@@ -1889,8 +1892,9 @@ async function markLessonDone(lesson, student, timeZone, marker, taughtBy) {
   if (student.user) {
     await notifyUser(student.user, {
       type: "schedule",
-      title: "Lesson marked done",
-      body: counted ? "Your tutor recorded an earlier lesson." : "You have " + lessonsLeft(remaining) + " left."
+      title: noShow ? "Missed lesson recorded" : "Lesson marked done",
+      body: (noShow ? "You were marked absent" + (lesson && lesson.start ? " for " + whenText(lesson.start, timeZone) : "") + ", so the lesson counts. " : "") +
+        (counted ? "Your tutor recorded an earlier lesson." : "You have " + lessonsLeft(remaining) + " left.")
     });
   }
   return remaining;
@@ -2013,7 +2017,8 @@ app.post("/students/:id/lesson-done", wrap(async (req, res) => {
   if (chosen === null) return res.status(400).json({ error: "Choose a teacher of this school." });
   const taughtBy = chosen !== undefined ? chosen : await lessonTeacher(me, lesson, student);
   const timeZone = await appTimezone();
-  await markLessonDone(lesson, student, timeZone, undefined, taughtBy);
+  if (req.body.noShow === true && !lesson) return res.status(400).json({ error: "Choose the lesson the student missed." });
+  await markLessonDone(lesson, student, timeZone, undefined, taughtBy, req.body.noShow === true);
   res.json({ student: await studentResponse(student.id, me), lesson: lesson });
 }));
 
@@ -2549,8 +2554,10 @@ app.patch("/lessons/:id", wrap(async (req, res) => {
     if ((change.status || current.status) === "done") {
       if (chosen !== undefined) change.taughtBy = chosen;
       else if (current.status !== "done") change.taughtBy = fallbackTeacher;
+      if (req.body.noShow !== undefined) change.noShow = req.body.noShow === true ? true : FieldValue.delete();
     } else if (current.status === "done") {
       change.taughtBy = FieldValue.delete();
+      change.noShow = FieldValue.delete();
     }
     tx.update(lessonRef, change);
 
@@ -3693,7 +3700,7 @@ app.post("/tutors/:uid/reset-password", wrap(async (req, res) => {
 
 /* ---------- teacher pay ---------- */
 
-// Lessons a teacher is paid for. A student no-show will join this list when it exists.
+// Lessons a teacher is paid for. A student no-show is a done lesson with noShow: true.
 const PAID_STATUSES = ["done"];
 const MAX_RATE = 100000;
 
@@ -3803,7 +3810,7 @@ app.get("/pay", wrap(async (req, res) => {
       sessions[key].lessonIds.push(l.id);
     } else {
       const st = map[l.student];
-      items.push({ group: false, start: start, minutes: Number(l.duration) || 60, name: st ? st.name : "Student",
+      items.push({ group: false, noShow: !!l.noShow, start: start, minutes: Number(l.duration) || 60, name: st ? st.name : "Student",
         who: who, fallback: legacyTeacher(st, ownerUidOf(staffSnap, me)), lessonIds: [l.id], studentId: l.student });
     }
   }
@@ -3830,7 +3837,7 @@ app.get("/pay", wrap(async (req, res) => {
     if (it.group) r.groupLessons += 1; else r.lessons += 1;
     r.minutes += it.minutes;
     if (amount === null) r.unpriced += 1; else r.amount = Math.round((r.amount + amount) * 100) / 100;
-    r.lines.push({ date: iso(it.start), name: it.name, group: it.group, minutes: it.minutes, rate: rate, amount: amount, lessonIds: it.lessonIds });
+    r.lines.push({ date: iso(it.start), name: it.name, group: it.group, noShow: !!it.noShow, minutes: it.minutes, rate: rate, amount: amount, lessonIds: it.lessonIds });
   }
   // A teacher with nothing this month still sees their own line.
   if (!owner && !rows[me.uid] && staff[me.uid]) {

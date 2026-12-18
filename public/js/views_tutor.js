@@ -917,7 +917,7 @@ export async function renderTutor(root, user, boot) {
         '<div class="row-actions">' + (!mayAct(l) ? "" :
           (isDone
             ? '<button class="btn small ghost" data-act="undo-done" data-id="' + l.id + '">Undo</button>'
-            : '<button class="btn small primary" data-act="lesson-done-id" data-id="' + l.id + '">Done</button>') +
+            : '<button class="btn small primary" data-act="lesson-done-id" data-id="' + l.id + '">Done</button>' + '<button class="btn small ghost" data-act="lesson-noshow-id" data-id="' + l.id + '">No-show</button>') +
           '<button class="btn small ghost" data-act="note-lesson" data-id="' + l.id + '">Note</button>') +
         "</div></div>";
     }).join("");
@@ -1016,6 +1016,7 @@ export async function renderTutor(root, user, boot) {
   }
 
   function statusBadge(lesson) {
+    if (lesson.status === "done" && lesson.noShow) return '<span class="badge soon">No-show</span>';
     if (lesson.status === "done") return '<span class="badge ok">Done</span>';
     if (lesson.status === "cancelled") return '<span class="badge muted">Cancelled</span>';
     return '<span class="badge accent">Scheduled</span>';
@@ -1048,7 +1049,7 @@ export async function renderTutor(root, user, boot) {
         '<div class="row-sub">' + lesson.duration + " min" + (lesson.note ? " · " + esc(lesson.note) : "") + "</div></div>" +
       statusBadge(lesson) + requestBadge(lesson) + countedBadge(lesson) +
       '<div class="row-actions">' + (!mine ? "" :
-        (canAct ? '<button class="btn small primary" data-act="lesson-done-id" data-id="' + lesson.id + '">Done</button>' : "") +
+        (canAct ? '<button class="btn small primary" data-act="lesson-done-id" data-id="' + lesson.id + '">Done</button>' + '<button class="btn small ghost" data-act="lesson-noshow-id" data-id="' + lesson.id + '">No-show</button>' : "") +
         (lesson.status === "done" ? '<button class="btn small ghost" data-act="undo-done" data-id="' + lesson.id + '">Undo</button>' : "") +
         (lesson.status === "cancelled" ? '<button class="btn small ghost" data-act="restore-lesson" data-id="' + lesson.id + '">Restore</button>' : "") +
         '<button class="btn small ghost" data-act="edit-lesson" data-id="' + lesson.id + '">Edit</button>' +
@@ -1064,11 +1065,12 @@ export async function renderTutor(root, user, boot) {
     const notice = lesson.absentNotice && lesson.absentNotice.note
       ? '<span class="badge soon">Can\'t attend: ' + esc(lesson.absentNotice.note) + "</span>"
       : "";
-    const badge = isDone ? '<span class="badge ok">Done</span>' : isCancelled ? '<span class="badge muted">Cancelled</span>' : "";
+    const badge = isDone ? statusBadge(lesson) : isCancelled ? '<span class="badge muted">Cancelled</span>' : "";
     let actions = "";
     if (!mayAct(lesson)) return '<div class="member-line' + (isDone ? " done" : "") + '"><span class="member-name">' + esc(s ? s.name : "Unknown student") + "</span>" + badge + notice + "</div>";
     if (lesson.status === "scheduled") {
       actions += '<button class="btn small primary" data-act="lesson-done-id" data-id="' + lesson.id + '">Done</button>';
+      actions += '<button class="btn small ghost" data-act="lesson-noshow-id" data-id="' + lesson.id + '">No-show</button>';
       actions += '<button class="btn small ghost" data-act="cancel-lesson" data-id="' + lesson.id + '">Cancel</button>';
     }
     if (isDone) actions += '<button class="btn small ghost" data-act="undo-done" data-id="' + lesson.id + '">Undo</button>';
@@ -1365,6 +1367,7 @@ export async function renderTutor(root, user, boot) {
       const actions = !mayAct(l) ? "" : l.group
         ? '<button class="btn small primary" data-act="group-done" data-group="' + esc(l.group) + '" data-start="' + esc(l.start) + '">Done for all</button>'
         : '<button class="btn small primary" data-act="lesson-done-id" data-id="' + esc(l.id) + '">Done</button>' +
+          '<button class="btn small ghost" data-act="lesson-noshow-id" data-id="' + esc(l.id) + '">No-show</button>' +
           '<button class="btn small ghost" data-act="cancel-lesson" data-id="' + esc(l.id) + '">Cancel</button>';
       return '<div class="row"><div class="time">' + esc(fmtTime(when)) + "</div>" +
         '<div class="row-main"><div class="row-title">' + title + "</div>" +
@@ -1450,7 +1453,7 @@ export async function renderTutor(root, user, boot) {
   function payLinesHtml(t) {
     if (!t.lines.length) return '<p class="hint">No paid lessons this month.</p>';
     return '<table class="log"><thead><tr><th>Date</th><th>Lesson</th><th class="num">Time</th><th class="num">Pay</th></tr></thead><tbody>' +
-      t.lines.map((l) => "<tr><td>" + esc(fmtDate(new Date(l.date))) + "</td><td>" + esc(l.name) + (l.group ? " (group)" : "") +
+      t.lines.map((l) => "<tr><td>" + esc(fmtDate(new Date(l.date))) + "</td><td>" + esc(l.name) + (l.group ? " (group)" : "") + (l.noShow ? " (no-show)" : "") +
         '</td><td class="num">' + l.minutes + " min</td><td class=\"num\">" + (l.amount === null ? "no rate" : esc(payMoney(l.amount))) + "</td></tr>").join("") +
       "</tbody></table>";
   }
@@ -1593,12 +1596,13 @@ export async function renderTutor(root, user, boot) {
       return {
         name: s.name,
         groups: groupsOf(s.id).map((g) => g.name).join(", "),
-        done: mine.filter((l) => l.status === "done").length,
+        done: mine.filter((l) => l.status === "done" && !l.noShow).length,
+        noShow: mine.filter((l) => l.status === "done" && l.noShow).length,
         cancelled: mine.filter((l) => l.status === "cancelled").length,
         scheduled: mine.filter((l) => l.status === "scheduled").length,
         missed: mine.filter((l) => l.status === "scheduled" && toDate(l.start) && toDate(l.start).getTime() < Date.now()).length
       };
-    }).filter((r) => r.done || r.cancelled || r.scheduled || r.missed).sort((a, b) => a.name.localeCompare(b.name));
+    }).filter((r) => r.done || r.noShow || r.cancelled || r.scheduled || r.missed).sort((a, b) => a.name.localeCompare(b.name));
     const totalDone = rows.reduce((n, r) => n + r.done, 0);
     const totalCancelled = rows.reduce((n, r) => n + r.cancelled, 0);
 
@@ -1637,8 +1641,8 @@ export async function renderTutor(root, user, boot) {
 
     html += '<div class="section-head" style="margin-top:8px"><h2>Lessons in ' + esc(monthLabel(month)) + "</h2></div>";
     html += rows.length
-      ? '<div class="panel"><table class="log"><thead><tr><th>Student</th><th>Group</th><th class="num">Taught</th><th class="num">Cancelled</th><th class="num">Missed</th><th class="num">Still scheduled</th></tr></thead><tbody>' +
-        rows.map((r) => "<tr><td>" + esc(r.name) + "</td><td>" + esc(r.groups) + '</td><td class="num">' + r.done + '</td><td class="num">' + r.cancelled + '</td><td class="num">' + r.missed + '</td><td class="num">' + r.scheduled + "</td></tr>").join("") +
+      ? '<div class="panel"><table class="log"><thead><tr><th>Student</th><th>Group</th><th class="num">Taught</th><th class="num">No-show</th><th class="num">Cancelled</th><th class="num">Not marked</th><th class="num">Still scheduled</th></tr></thead><tbody>' +
+        rows.map((r) => "<tr><td>" + esc(r.name) + "</td><td>" + esc(r.groups) + '</td><td class="num">' + r.done + '</td><td class="num">' + r.noShow + '</td><td class="num">' + r.cancelled + '</td><td class="num">' + r.missed + '</td><td class="num">' + r.scheduled + "</td></tr>").join("") +
         "</tbody></table></div>"
       : '<div class="empty"><p>No lessons in this month.</p></div>';
 
@@ -1697,7 +1701,7 @@ export async function renderTutor(root, user, boot) {
       data.lessons.forEach((l) => {
         const d = toDate(l.start);
         const from = l.source === "group" ? "group" : l.source === "weekly" ? "weekly times" : "single date";
-        rows.push([d ? isoDay(d) : "", d ? isoTime(d) : "", nameOf(l.student), l.groupName || "", l.duration, l.status, from, l.note || ""]);
+        rows.push([d ? isoDay(d) : "", d ? isoTime(d) : "", nameOf(l.student), l.groupName || "", l.duration, l.status === "done" && l.noShow ? "no-show" : l.status, from, l.note || ""]);
       });
       downloadCsv("lessons.csv", rows);
     }
@@ -2307,7 +2311,10 @@ export async function renderTutor(root, user, boot) {
         field("lDuration", "Minutes", "number", editing ? lesson.duration : 60, 'min="10" max="240" step="5"') +
         (editing
           ? '<div class="field"><label for="lStatus">Status</label><select id="lStatus">' +
-            ["scheduled", "done", "cancelled"].map((st) => '<option value="' + st + '"' + (lesson.status === st ? " selected" : "") + ">" + st + "</option>").join("") + "</select></div>"
+            [["scheduled", "scheduled"], ["done", "done"], ["noshow", "no-show (student did not come)"], ["cancelled", "cancelled"]].map((o) => {
+              const current = lesson.status === "done" && lesson.noShow ? "noshow" : lesson.status;
+              return '<option value="' + o[0] + '"' + (current === o[0] ? " selected" : "") + ">" + o[1] + "</option>";
+            }).join("") + "</select></div>"
           : "<div></div>") +
       "</div>" +
       '<div class="field"><label for="lNote">Note</label><textarea id="lNote" maxlength="300">' + esc(editing ? lesson.note || "" : "") + "</textarea></div>" +
@@ -2330,7 +2337,9 @@ export async function renderTutor(root, user, boot) {
           note: form.querySelector("#lNote").value.trim()
         };
         if (editing) {
-          payload.status = form.querySelector("#lStatus").value;
+          const chosenStatus = form.querySelector("#lStatus").value;
+          payload.status = chosenStatus === "noshow" ? "done" : chosenStatus;
+          if (payload.status === "done") payload.noShow = chosenStatus === "noshow";
           if (form.querySelector("#lCounted")) payload.alreadyCounted = form.querySelector("#lCounted").checked;
           await api("PATCH", "/api/lessons/" + lesson.id, payload);
           toast("Lesson updated");
@@ -3148,13 +3157,15 @@ export async function renderTutor(root, user, boot) {
       openAdjust(id);
     } else if (act === "lesson-done") {
       openLessonDone(id);
-    } else if (act === "lesson-done-id") {
+    } else if (act === "lesson-done-id" || act === "lesson-noshow-id") {
       const lesson = findLesson(id);
       if (!lesson) return;
+      const noShow = act === "lesson-noshow-id";
+      if (noShow && !confirmAction("Record a no-show? The student did not come; the lesson is taken from their package and the teacher is paid.")) return;
       btn.disabled = true;
       try {
-        await api("POST", "/api/students/" + lesson.student + "/lesson-done", { lessonId: lesson.id });
-        toast("Lesson recorded");
+        await api("POST", "/api/students/" + lesson.student + "/lesson-done", { lessonId: lesson.id, noShow: noShow });
+        toast(noShow ? "No-show recorded" : "Lesson recorded");
         load();
       } catch (err) {
         toast(err.message, "error");

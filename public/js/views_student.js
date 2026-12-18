@@ -160,7 +160,7 @@ export async function renderStudent(root, user, boot) {
 
   function pastRowHtml(lesson) {
     const start = toDate(lesson.start);
-    const badge = lesson.status === "done" ? '<span class="badge ok">Done</span>' : (lesson.status === "cancelled" ? '<span class="badge muted">Cancelled</span>' : '<span class="badge muted">Missed</span>');
+    const badge = lesson.status === "done" && lesson.noShow ? '<span class="badge soon">Missed (counted)</span>' : lesson.status === "done" ? '<span class="badge ok">Done</span>' : (lesson.status === "cancelled" ? '<span class="badge muted">Cancelled</span>' : '<span class="badge muted">Missed</span>');
     if (isGroup(lesson)) {
       const mates = mateNames(lesson.groupMembers);
       return '<div class="row past"><div class="time">' + esc(fmtTime(start)) + "</div>" +

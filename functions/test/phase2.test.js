@@ -844,3 +844,42 @@ test("pay report: a rate change applies from its date; earlier lessons use the f
   r = await call("owner", "GET", "/pay?month=" + month);
   assert.equal(r.body.teachers.find((t) => t.uid === "tA").amount, 80);
 });
+
+/* ---------- student no-show ---------- */
+
+test("no-show: stored as done with noShow, uses a lesson, is paid, can be undone or changed", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  await call("owner", "POST", "/tutors/tA/pay", { rate: 60 });
+  const before = (await get("students/sA")).remaining;
+  const r = await call("tA", "POST", "/students/sA/lesson-done", { lessonId: "lA_own", noShow: true });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  let l = await get("lessons/lA_own");
+  assert.equal(l.status, "done");
+  assert.equal(l.noShow, true);
+  assert.equal(l.taughtBy, "tA");
+  assert.equal((await get("students/sA")).remaining, before - 1);
+  const hist = (await db.collection("history").where("student", "==", "sA").get()).docs.map((d) => d.data().note);
+  assert.ok(hist.some((n) => /^No-show: /.test(n)), JSON.stringify(hist));
+  const note = (await db.collection("notifications").where("user", "==", "u1").get()).docs.map((d) => d.data().title);
+  assert.ok(note.indexOf("Missed lesson recorded") !== -1);
+
+  // Paid like a taught lesson, and marked as a no-show in the pay lines.
+  const month = await monthOf("lA_own");
+  const pay = (await call("tA", "GET", "/pay?month=" + month)).body.teachers[0];
+  const line = pay.lines.find((x) => x.lessonIds.indexOf("lA_own") !== -1);
+  assert.equal(line.noShow, true);
+  assert.equal(line.amount, 60);
+
+  // The owner can turn it into a normal done lesson, and back; undo clears it and gives the lesson back.
+  assert.equal((await call("owner", "PATCH", "/lessons/lA_own", { status: "done", noShow: false })).status, 200);
+  assert.equal((await get("lessons/lA_own")).noShow, undefined);
+  assert.equal((await get("students/sA")).remaining, before - 1); // no second charge
+  assert.equal((await call("owner", "PATCH", "/lessons/lA_own", { status: "done", noShow: true })).status, 200);
+  assert.equal((await get("lessons/lA_own")).noShow, true);
+  assert.equal((await call("tA", "POST", "/lessons/lA_own/undo-done")).status, 200);
+  l = await get("lessons/lA_own");
+  assert.equal(l.status, "scheduled");
+  assert.equal(l.noShow, undefined);
+  assert.equal(l.taughtBy, undefined);
+  assert.equal((await get("students/sA")).remaining, before);
+});
