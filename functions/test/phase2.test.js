@@ -1191,3 +1191,49 @@ test("who taught: owner moves a marked lesson to another teacher; pay follows; b
   assert.equal((await notes("tA")).length, 2);
   assert.equal((await db.collection("notifications").where("user", "==", "owner").where("type", "==", "pay").get()).size, 0);
 });
+
+/* ---------- unmarked lesson reminders ---------- */
+
+test("unmarked lessons: teachers reminded once the next morning (cover first, requests left out); owner summary after 3 days", async () => {
+  const sent = async (uid) => (await db.collection("notifications").where("user", "==", uid).where("type", "==", "unmarked").get()).docs.map((d) => d.data());
+  // Before 9 am school time nothing is sent.
+  await call("owner", "POST", "/settings/timezone", { timezone: zoneWithHour(0, 8) });
+  await db.doc("lessons/lB").update({ start: at(-30) });
+  await call("owner", "POST", "/scheduler/run");
+  assert.equal((await db.collection("notifications").where("type", "==", "unmarked").get()).size, 0);
+
+  const tz = zoneWithHour(10, 22);
+  await call("owner", "POST", "/settings/timezone", { timezone: tz });
+  const h = Number(new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "2-digit", hour12: false }).format(new Date())) % 24;
+  const yesterday = at(-(h + 3)); // about 9 pm yesterday, school time
+  await db.doc("lessons/lB").update({ start: yesterday });                 // sB: tB
+  await db.doc("lessons/lA_group").update({ start: yesterday });           // group g: tB
+  await db.doc("students/sA").update({ cover: [{ uid: "tB", until: at(100), from: at(-120) }] });
+  await db.doc("lessons/lA_own").update({ start: yesterday });             // sA: tA, but tB covers
+  await db.doc("lessons/lB_req").set({ student: "sB", user: "", orgId: "org1", teacherIds: ["tB"], status: "scheduled", start: yesterday,
+    duration: 60, source: "manual", note: "", requestStatus: "pending", requestType: "cancel" });
+  await db.doc("lessons/lO").update({ start: at(-24 * 4 - 1) });          // owner's own, 4 days ago
+  await db.doc("lessons/lB_old").set({ student: "sB", user: "", orgId: "org1", teacherIds: ["tB"], status: "scheduled", start: at(-24 * 5),
+    duration: 60, source: "manual", note: "", requestStatus: "" });
+
+  await call("owner", "POST", "/scheduler/run");
+  await call("owner", "POST", "/scheduler/run");
+  const b = await sent("tB");
+  assert.equal(b.length, 1);
+  assert.equal(b[0].title, "3 lessons not marked yet");
+  assert.match(b[0].body, /sB/); assert.match(b[0].body, /sA/); assert.match(b[0].body, /G/);
+  assert.equal((await sent("tA")).length, 0);
+  assert.ok((await get("lessons/lB")).markReminderAt);
+  assert.equal((await get("lessons/lB_req")).markReminderAt, undefined);
+
+  const o = await sent("owner");
+  assert.equal(o.length, 1);
+  assert.equal(o[0].title, "2 lessons unmarked for 3+ days");
+  assert.match(o[0].body, /You: 1/);
+  assert.match(o[0].body, /tB: 1/);
+
+  // Each lesson is reminded about once: a new day sends nothing more to tB.
+  await db.collection("notifications").where("type", "==", "unmarked").get().then((s) => Promise.all(s.docs.map((d) => d.ref.delete())));
+  await call("owner", "POST", "/scheduler/run");
+  assert.equal((await sent("tB")).length, 0);
+});

@@ -1015,6 +1015,125 @@ async function studentsFor(lessonDocs) {
   return map;
 }
 
+// Lessons left unmarked (still "scheduled" after they happened). From 9 am school time each
+// teacher gets one reminder about the lessons of the previous two days, each lesson once
+// (markReminderAt is set on it). Owners get one summary a day of lessons unmarked for 3 days or
+// more, per teacher. Who is responsible: cover running at the lesson's start, else the student's
+// or group's own teachers, else the owners (their own students).
+const UNMARKED_NOTICE_HOUR = 9;
+const UNMARKED_ESCALATE_DAYS = 3;
+
+function lessonResponsible(l, holder, owners) {
+  if (!holder) return owners;
+  const at = toDate(l.start).getTime();
+  const covering = (Array.isArray(holder.cover) ? holder.cover : [])
+    .filter((c) => c && c.uid && toDate(c.until) && toDate(c.until).getTime() > at && !(toDate(c.from) && toDate(c.from).getTime() > at))
+    .map((c) => c.uid);
+  if (covering.length) return Array.from(new Set(covering));
+  const own = (Array.isArray(holder.teachers) ? holder.teachers : []).filter(Boolean);
+  return own.length ? Array.from(new Set(own)) : owners;
+}
+
+async function unmarkedReminders(timeZone) {
+  const now = new Date();
+  const p = zonedParts(now, timeZone);
+  if ((Number(p.hour) % 24) < UNMARKED_NOTICE_HOUR) return;
+  const today = zonedDate(Number(p.year), Number(p.month), Number(p.day), 0, 0, timeZone);
+  const dayKey = p.year + "-" + p.month + "-" + p.day;
+  const oldest = new Date(now.getTime() - 60 * 86400000);
+  const snap = await db.collection("lessons").where("status", "==", "scheduled")
+    .where("start", ">=", TS.fromDate(oldest)).where("start", "<", TS.fromDate(today)).get();
+  if (snap.empty) return;
+  const lessons = snap.docs.map((d) => Object.assign({ id: d.id, ref: d.ref }, d.data()));
+  const map = await studentsFor(snap.docs);
+  const groups = {};
+  const ownersByOrg = {};
+  const users = {};
+  const nameOf = async (uid) => {
+    if (users[uid] === undefined) {
+      const u = await db.collection("users").doc(uid).get();
+      users[uid] = u.exists ? u.data().name || u.data().email || "A teacher" : "A teacher";
+    }
+    return users[uid];
+  };
+  // One entry per individual lesson or group session.
+  const entries = {};
+  for (const l of lessons) {
+    const student = map[l.student];
+    if (student && (student.paused || student.archived)) continue;
+    let holder = student || null;
+    if (l.group) {
+      if (groups[l.group] === undefined) groups[l.group] = await getGroup(l.group);
+      holder = groups[l.group];
+    }
+    const org = l.orgId || "";
+    if (!ownersByOrg[org]) ownersByOrg[org] = await ownerIds(org || undefined);
+    const start = toDate(l.start);
+    const key = l.group ? "g:" + l.group + ":" + start.getTime() : "s:" + l.id;
+    if (!entries[key]) {
+      entries[key] = { start: start, label: l.group ? (l.groupName || (holder && holder.name) || "Group") : (student ? student.name : "a lesson"),
+        who: lessonResponsible(l, holder, ownersByOrg[org]), owners: ownersByOrg[org], refs: [], reminded: true, pending: false };
+    }
+    entries[key].refs.push(l.ref);
+    if (!l.markReminderAt) entries[key].reminded = false;
+    if (l.requestStatus === "pending") entries[key].pending = true;
+  }
+  const list = Object.keys(entries).map((k) => entries[k]).sort((a, b) => a.start - b.start);
+
+  // Teachers: the lessons of the last two days not reminded about yet (an open request is
+  // waiting for a decision, not for marking, so it is left out).
+  const recentFrom = today.getTime() - 2 * 86400000;
+  const perTeacher = {};
+  for (const e of list) {
+    if (e.reminded || e.pending || e.start.getTime() < recentFrom) continue;
+    for (const uid of e.who) (perTeacher[uid] = perTeacher[uid] || []).push(e);
+  }
+  const marked = new Set();
+  for (const uid of Object.keys(perTeacher)) {
+    const mine = perTeacher[uid];
+    await notifyUser(uid, {
+      type: "unmarked",
+      title: mine.length + (mine.length === 1 ? " lesson not marked yet" : " lessons not marked yet"),
+      body: mine.map((e) => whenText(e.start, timeZone) + " " + e.label).join(", ") + ". Mark each one done, no-show or cancelled.",
+      dedupeKey: "unmarked:" + uid + ":" + dayKey
+    });
+    mine.forEach((e) => marked.add(e));
+  }
+  for (const e of marked) {
+    for (const ref of e.refs) await ref.update({ markReminderAt: TS.now() });
+  }
+
+  // Owners: who has lessons unmarked for 3 days or more, once a day.
+  const late = list.filter((e) => e.start.getTime() <= now.getTime() - UNMARKED_ESCALATE_DAYS * 86400000);
+  const perOwner = {};
+  for (const e of late) {
+    for (const o of e.owners) {
+      const byTeacher = (perOwner[o] = perOwner[o] || {});
+      for (const uid of e.who) {
+        const row = (byTeacher[uid] = byTeacher[uid] || { count: 0, oldest: e.start });
+        row.count += 1;
+        if (e.start < row.oldest) row.oldest = e.start;
+      }
+    }
+  }
+  for (const o of Object.keys(perOwner)) {
+    const rows = [];
+    let total = 0;
+    for (const uid of Object.keys(perOwner[o])) {
+      const r = perOwner[o][uid];
+      total += r.count;
+      rows.push((uid === o ? "You" : await nameOf(uid)) + ": " + r.count + " (oldest " +
+        r.oldest.toLocaleDateString("en-GB", { timeZone: timeZone, day: "numeric", month: "short" }) + ")");
+    }
+    await notifyUser(o, {
+      type: "unmarked",
+      title: total + (total === 1 ? " lesson" : " lessons") + " unmarked for " + UNMARKED_ESCALATE_DAYS + "+ days",
+      body: rows.sort().join(", ") + ". Packages and teacher pay are not up to date until they are marked.",
+      dedupeKey: "unmarked-owner:" + o + ":" + dayKey
+    });
+  }
+}
+
 // Reminders and the tutor's summary look at the next hours only, so they run every
 // five minutes and read just the lessons in that window and their students.
 async function runReminders(timeZone) {
@@ -1098,6 +1217,7 @@ async function runHourly(timeZone) {
   }
   await sendCoverStarts(coverStarts, timeZone);
   try { await warnUncoveredTimeOff(); } catch (e) { console.error("time off warning failed", e); }
+  try { await unmarkedReminders(timeZone); } catch (e) { console.error("unmarked reminders failed", e); }
   await packageAlerts(students);
 }
 

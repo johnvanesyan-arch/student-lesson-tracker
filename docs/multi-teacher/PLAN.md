@@ -823,3 +823,14 @@ moves to that teacher's pay (`POST /pay/taught-by`, owner only, done lessons onl
 loses the lesson and the one who gets it are notified (not the owner, and nobody when nothing changes).
 Lessons from before "who taught" was recorded have no previous teacher stored, so only the new one is
 told. A month already recorded as paid is not locked: its badge shows the difference.
+
+**Unmarked lesson reminders (18 Dec 2026).** Decided: teachers once, the next morning; owner summary
+after 3 days. Hourly job, from 9 am school time (`unmarkedReminders`): lessons still "scheduled"
+before today. Teachers: one notification (type `unmarked`, at most one a day) listing the lessons of
+the previous two days not reminded about yet; each lesson (every member record of a group session) then
+gets `markReminderAt` and is never reminded again. Lessons with an open student request are left out
+(they wait for a decision). Responsible: cover running at the lesson's start, else the student's or
+group's own teachers, else the owners. Owners: one summary a day of lessons unmarked for 3+ days (up
+to 60 days back), per responsible teacher with the oldest date. Paused and archived students are
+skipped. Note for the first deploy: older unmarked lessons are not sent to teachers, but appear in
+the owner summary.
