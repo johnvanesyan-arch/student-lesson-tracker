@@ -3531,6 +3531,23 @@ app.post("/tutors", wrap(async (req, res) => {
   res.status(201).json({ ok: true, uid: user.uid });
 }));
 
+// The owner can set a new password for a staff member who cannot sign in.
+app.post("/tutors/:uid/reset-password", wrap(async (req, res) => {
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const uid = req.params.uid;
+  if (uid === me.uid) return res.status(400).json({ error: "Change your own password with “Forgot your password?” on the sign-in screen." });
+  if (!(await validStaffIds([uid], me.orgId)).length) return res.status(404).json({ error: "Staff member not found." });
+  const password = String(req.body.password || "");
+  if (password.length < 8) return res.status(400).json({ error: "Use a password of at least 8 characters." });
+  try {
+    await auth.updateUser(uid, { password: password });
+  } catch (e) {
+    return res.status(400).json({ error: "Could not change the password. Try again." });
+  }
+  res.json({ ok: true });
+}));
+
 app.delete("/tutors/:uid", wrap(async (req, res) => {
   const me = await requireTutor(req, res);
   if (!me) return;

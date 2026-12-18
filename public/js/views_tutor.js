@@ -2203,6 +2203,23 @@ export async function renderTutor(root, user, boot) {
     });
   }
 
+  function openResetStaffPassword(t) {
+    const modal = openModal({
+      title: "New password for " + t.name,
+      body: '<p class="hint" style="margin-bottom:12px">This replaces the password ' + esc(t.name) + " uses to sign in. Tell them the new one — they can change it themselves later with “Forgot your password?”.</p>" +
+        field("stPassword", "New password (8+ characters)", "password", "", 'autocomplete="new-password"'),
+      submitLabel: "Save new password",
+      onSubmit: async (form) => {
+        const password = form.querySelector("#stPassword").value;
+        if (password.length < 8) throw new Error("Use a password of at least 8 characters.");
+        await api("POST", "/api/tutors/" + t.uid + "/reset-password", { password: password });
+        toast("Password changed");
+        modal.close();
+        openSettings();
+      }
+    });
+  }
+
   async function openSettings() {
     let tutors = [];
     try {
@@ -2220,6 +2237,7 @@ export async function renderTutor(root, user, boot) {
         tutors.map((t) => '<div class="row"><div class="row-main"><div class="row-title">' + esc(t.name) + (t.self ? " (you)" : "") + "</div>" +
           '<div class="row-sub">' + esc(t.email) + (t.role === "teacher" ? " · teacher" : " · owner") + "</div></div>" +
           (t.self ? "" : '<div class="row-actions"><button type="button" class="btn small" data-cover-teacher="' + esc(t.uid) + '">Cover…</button>' +
+            '<button type="button" class="btn small ghost" data-reset-staff="' + esc(t.uid) + '">Reset password</button>' +
             '<button type="button" class="btn small danger" data-remove-tutor="' + esc(t.uid) + '">Remove</button></div>') + "</div>").join("") +
       "</div>" +
       '<div class="row2">' + field("tName", "Name", "text", "") + field("tEmail", "Email", "email", "") + "</div>" +
@@ -2232,6 +2250,14 @@ export async function renderTutor(root, user, boot) {
       const add = e.target.closest("[data-add-tutor]");
       const remove = e.target.closest("[data-remove-tutor]");
       const coverBtn = e.target.closest("[data-cover-teacher]");
+      const resetBtn = e.target.closest("[data-reset-staff]");
+      if (resetBtn) {
+        const t = tutors.find((x) => x.uid === resetBtn.getAttribute("data-reset-staff"));
+        if (!t) return;
+        modal.close();
+        openResetStaffPassword(t);
+        return;
+      }
       if (coverBtn) {
         modal.close();
         openCoverAll(coverBtn.getAttribute("data-cover-teacher"));

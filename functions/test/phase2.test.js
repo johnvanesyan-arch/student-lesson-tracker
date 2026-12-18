@@ -266,6 +266,22 @@ test("new student created with a teacher is stamped from the start", async () =>
 
 /* ---------- staff accounts ---------- */
 
+test("owner can reset a staff password; nobody else can, and not across orgs", async () => {
+  const ok = await call("owner", "POST", "/tutors/tA/reset-password", { password: "newpass123" });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  const r = await fetch("http://" + process.env.FIREBASE_AUTH_EMULATOR_HOST +
+    "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=fake", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "tA@x.test", password: "newpass123", returnSecureToken: true })
+  });
+  assert.equal(r.status, 200);
+  assert.equal((await call("owner", "POST", "/tutors/tA/reset-password", { password: "short" })).status, 400);
+  assert.equal((await call("owner", "POST", "/tutors/owner/reset-password", { password: "newpass123" })).status, 400);
+  assert.equal((await call("owner", "POST", "/tutors/tX/reset-password", { password: "newpass123" })).status, 404);
+  assert.equal((await call("owner", "POST", "/tutors/nobody/reset-password", { password: "newpass123" })).status, 404);
+  assert.equal((await call("tB", "POST", "/tutors/tA/reset-password", { password: "newpass123" })).status, 403);
+});
+
 test("new staff are teachers; removing one takes them off students and groups", async () => {
   const add = await call("owner", "POST", "/tutors", { name: "Neu", email: "neu@x.test", password: "password123" });
   assert.equal(add.status, 201);
