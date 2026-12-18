@@ -722,3 +722,125 @@ test("a new student's private fields go to studentPrivate, with access fields on
   assert.equal(s.orgId, "org1");
   assert.equal((await get("studentPrivate/" + id)).note, "n");
 });
+
+/* ---------- teacher pay ---------- */
+
+const monthOf = async (id) => { const d = (await get("lessons/" + id)).start.toDate(); return d.getUTCFullYear() + "-" + String(d.getUTCMonth() + 1).padStart(2, "0"); };
+
+test("pay rates: owner sets them, with history; teachers cannot; bad values refused", async () => {
+  const r = await call("owner", "POST", "/tutors/tA/pay", { rate: "60", groupRate: 90.5 });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const u = await get("users/tA");
+  assert.equal(u.payRate, 60);
+  assert.equal(u.groupPayRate, 90.5);
+  assert.equal(u.payRates.length, 1);
+  assert.equal((await call("owner", "POST", "/tutors/tA/pay", { rate: 70, groupRate: "" })).status, 200);
+  assert.equal((await get("users/tA")).payRates.length, 2);
+  assert.equal((await get("users/tA")).groupPayRate, null);
+  const list = (await call("owner", "GET", "/tutors")).body.tutors;
+  assert.equal(list.find((t) => t.uid === "tA").payRate, 70);
+  assert.equal((await call("tA", "POST", "/tutors/tA/pay", { rate: 999 })).status, 403);
+  assert.equal((await call("owner", "POST", "/tutors/tA/pay", { rate: -1 })).status, 400);
+  assert.equal((await call("owner", "POST", "/tutors/tA/pay", { rate: "abc" })).status, 400);
+  assert.equal((await call("owner", "POST", "/tutors/tX/pay", { rate: 10 })).status, 404);
+});
+
+test("who taught: recorded when marked done, by the marker or the usual teacher; cleared on undo", async () => {
+  // A teacher marking: that teacher, and a teacher cannot name someone else.
+  assert.equal((await call("tA", "POST", "/students/sA/lesson-done", { lessonId: "lA_own", taughtBy: "tB" })).status, 200);
+  assert.equal((await get("lessons/lA_own")).taughtBy, "tA");
+  // The owner marking: the only teacher; nobody assigned: the owner.
+  assert.equal((await call("owner", "POST", "/students/sB/lesson-done", { lessonId: "lB" })).status, 200);
+  assert.equal((await get("lessons/lB")).taughtBy, "tB");
+  assert.equal((await call("owner", "POST", "/students/sO/lesson-done", { lessonId: "lO" })).status, 200);
+  assert.equal((await get("lessons/lO")).taughtBy, "owner");
+  // Undo clears it; with running cover the substitute is the default; the owner may name someone.
+  assert.equal((await call("owner", "PATCH", "/lessons/lB", { status: "scheduled" })).status, 200);
+  assert.equal((await get("lessons/lB")).taughtBy, undefined);
+  await db.doc("students/sB").update({ cover: [{ uid: "tA", until: at(72) }] });
+  assert.equal((await call("owner", "PATCH", "/lessons/lB", { status: "done" })).status, 200);
+  assert.equal((await get("lessons/lB")).taughtBy, "tA");
+  assert.equal((await call("owner", "PATCH", "/lessons/lB", { taughtBy: "tB" })).status, 200);
+  assert.equal((await get("lessons/lB")).taughtBy, "tB");
+  assert.equal((await call("owner", "PATCH", "/lessons/lB", { taughtBy: "tX" })).status, 400); // other org
+  // Group: the group's teacher; the owner can name another.
+  const start = (await get("lessons/lA_group")).start.toDate().toISOString();
+  assert.equal((await call("owner", "POST", "/group-lessons/done", { groupId: "g", start: start, taughtBy: "tA" })).status, 200);
+  assert.equal((await get("lessons/lA_group")).taughtBy, "tA");
+});
+
+test("pay report: hours times rate, a group session paid once at the group rate, teachers see only their own", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  await call("owner", "POST", "/tutors/tA/pay", { rate: 60, groupRate: 90 });
+  await call("owner", "POST", "/tutors/tB/pay", { rate: 50, groupRate: 80 });
+  // Group g gets a second member, so its session has two lesson records.
+  const gStart = (await get("lessons/lA_group")).start;
+  await db.doc("groups/g").update({ members: ["sA", "sB"] });
+  await db.doc("lessons/lB_group").set({ student: "sB", user: "", orgId: "org1", teacherIds: ["tB"], status: "scheduled",
+    start: gStart, duration: 90, source: "group", group: "g", groupName: "G", note: "", requestStatus: "" });
+  await db.doc("lessons/lA_group").update({ duration: 90 });
+  assert.equal((await call("tB", "POST", "/group-lessons/done", { groupId: "g", start: gStart.toDate().toISOString() })).status, 200);
+  assert.equal((await call("tA", "POST", "/students/sA/lesson-done", { lessonId: "lA_own" })).status, 200);
+  assert.equal((await call("owner", "POST", "/students/sB/lesson-done", { lessonId: "lB" })).status, 200);
+  const sameMonth = (await monthOf("lA_group")) === (await monthOf("lA_own")) && (await monthOf("lA_own")) === (await monthOf("lB"));
+
+  const month = await monthOf("lA_group");
+  const r = await call("owner", "GET", "/pay?month=" + month);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const tB = r.body.teachers.find((t) => t.uid === "tB");
+  assert.equal(tB.groupLessons, 1); // two members, one session
+  assert.equal(tB.lines.find((l) => l.group).amount, 120); // 1.5 h x 80
+  if (sameMonth) {
+    assert.equal(tB.lessons, 1);
+    assert.equal(tB.amount, 120 + 50);
+    const tA = r.body.teachers.find((t) => t.uid === "tA");
+    assert.equal(tA.amount, 60);
+  }
+  // A teacher sees only their own line, never another teacher's or the unassigned list.
+  const mine = await call("tA", "GET", "/pay?month=" + month);
+  assert.deepEqual(mine.body.teachers.map((t) => t.uid), ["tA"]);
+  assert.deepEqual(mine.body.unassigned, []);
+  assert.equal((await call("u1", "GET", "/pay")).status, 403);
+});
+
+test("pay report: lessons nobody is set for are listed for the owner, and can be given a teacher", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  await call("owner", "POST", "/tutors/tB/pay", { rate: 50 });
+  await db.doc("students/sB").update({ teachers: ["tA", "tB"] });
+  assert.equal((await call("owner", "POST", "/students/sB/lesson-done", { lessonId: "lB" })).status, 200);
+  assert.equal((await get("lessons/lB")).taughtBy, ""); // two teachers: not decided
+  const month = await monthOf("lB");
+  let r = await call("owner", "GET", "/pay?month=" + month);
+  assert.equal(r.body.unassigned.length, 1);
+  assert.deepEqual(r.body.unassigned[0].lessonIds, ["lB"]);
+  assert.equal((await call("tB", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tB" })).status, 403);
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lO"], taughtBy: "tB" })).status, 400); // not done
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tB" })).status, 200);
+  r = await call("owner", "GET", "/pay?month=" + month);
+  assert.equal(r.body.unassigned.length, 0);
+  assert.equal(r.body.teachers.find((t) => t.uid === "tB").amount, 50);
+});
+
+test("pay report: a rate change applies from its date; earlier lessons use the first rate; no rate means unpriced", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  await db.doc("lessons/lA_own").update({ start: at(24) });
+  await db.doc("lessons/lA_group").update({ start: at(26) });
+  assert.equal((await call("tA", "POST", "/students/sA/lesson-done", { lessonId: "lA_own" })).status, 200);
+  const month = await monthOf("lA_own");
+  let r = await call("owner", "GET", "/pay?month=" + month);
+  let tA = r.body.teachers.find((t) => t.uid === "tA");
+  assert.equal(tA.unpriced, 1);
+  assert.equal(tA.lines[0].amount, null);
+  // Rate 40 from far back, 80 from after the lesson: the lesson keeps 40.
+  await db.doc("users/tA").update({ payRate: 80, payRates: [
+    { from: at(25), rate: 80, groupRate: null },
+    { from: at(-240), rate: 40, groupRate: null }
+  ] });
+  r = await call("owner", "GET", "/pay?month=" + month);
+  tA = r.body.teachers.find((t) => t.uid === "tA");
+  assert.equal(tA.amount, 40);
+  // Only a later rate: the lesson uses that first rate.
+  await db.doc("users/tA").update({ payRates: [{ from: at(25), rate: 80, groupRate: null }] });
+  r = await call("owner", "GET", "/pay?month=" + month);
+  assert.equal(r.body.teachers.find((t) => t.uid === "tA").amount, 80);
+});

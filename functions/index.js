@@ -1796,7 +1796,7 @@ async function undoLessonDone(lesson, student, timeZone) {
     const counted = !!l.alreadyCounted;
     const before = Number(s.remaining || 0);
     const remaining = counted ? before : before + 1;
-    tx.update(lessonRef, { status: "scheduled", markedByDay: null, updatedAt: TS.now() });
+    tx.update(lessonRef, { status: "scheduled", markedByDay: null, taughtBy: FieldValue.delete(), updatedAt: TS.now() });
     if (!counted) tx.update(studentRef, { remaining: remaining, updatedAt: TS.now() });
     const note = (l.groupName ? "Group lesson on " : "Lesson on ") + whenText(l.start, timeZone) +
       (counted ? " (already counted in the package)" : "") + " put back";
@@ -1815,6 +1815,36 @@ async function undoLessonDone(lesson, student, timeZone) {
   return remaining;
 }
 
+/* ---------- who taught a lesson (teacher pay) ---------- */
+
+// Who is paid for a lesson that is being marked done. A teacher marking it: that teacher.
+// The owner marking it: a running cover teacher, else the only teacher, else the owner
+// when nobody is assigned; "" when several teachers share it (the owner picks later).
+function defaultTeacher(me, x) {
+  if (!isOwner(me)) return me.uid;
+  const cover = activeCover(x);
+  if (cover.length) return cover[0];
+  const list = Array.isArray(x && x.teachers) ? x.teachers.filter((u) => typeof u === "string" && u) : [];
+  if (!list.length) return me.uid;
+  return list.length === 1 ? list[0] : "";
+}
+
+// The teacher for one lesson: the group's for a group lesson, the student's otherwise.
+async function lessonTeacher(me, lesson, student) {
+  if (!isOwner(me)) return me.uid;
+  const group = lesson && lesson.group ? await getGroup(lesson.group) : null;
+  return defaultTeacher(me, group || student);
+}
+
+// The owner may name who taught (body.taughtBy). Returns the uid, "" for "not set", or null
+// when the value is not a staff account of this school. Teachers cannot name anyone.
+async function chosenTeacher(me, value) {
+  if (!isOwner(me) || value === undefined) return undefined;
+  const uid = cleanText(value, 128);
+  if (!uid) return "";
+  return (await validStaffIds([uid], me.orgId)).length ? uid : null;
+}
+
 // Marks one lesson done and takes one lesson from the student's package.
 // A lesson that was already counted when the package was set up keeps the count
 // as it is, so the package is not charged for it twice.
@@ -1822,7 +1852,7 @@ async function undoLessonDone(lesson, student, timeZone) {
 // left at the moment of writing, both checked inside the transaction. A second tap
 // on "done" is then refused instead of taking a second lesson off the package.
 // Refused codes: "no-lessons" (package empty), "not-scheduled" (already done or cancelled).
-async function markLessonDone(lesson, student, timeZone, marker) {
+async function markLessonDone(lesson, student, timeZone, marker, taughtBy) {
   const lessonRef = lesson ? db.collection("lessons").doc(lesson.id) : null;
   const studentRef = db.collection("students").doc(student.id);
   const historyRef = db.collection("history").doc();
@@ -1843,7 +1873,7 @@ async function markLessonDone(lesson, student, timeZone, marker) {
     if (!counted && before <= 0) throw new Refused("No lessons left. Add a new package first.", 400, "no-lessons");
     const remaining = counted ? before : before - 1;
     if (lessonRef) {
-      const change = { status: "done", requestStatus: "", updatedAt: TS.now() };
+      const change = { status: "done", requestStatus: "", taughtBy: taughtBy || "", updatedAt: TS.now() };
       if (marker) change.markedByDay = marker;
       tx.update(lessonRef, change);
     }
@@ -1979,8 +2009,11 @@ app.post("/students/:id/lesson-done", wrap(async (req, res) => {
   }
   // Whether a lesson is left, and whether the lesson is still open, is checked inside
   // markLessonDone's transaction; a refusal becomes the answer to this request.
+  const chosen = await chosenTeacher(me, req.body.taughtBy);
+  if (chosen === null) return res.status(400).json({ error: "Choose a teacher of this school." });
+  const taughtBy = chosen !== undefined ? chosen : await lessonTeacher(me, lesson, student);
   const timeZone = await appTimezone();
-  await markLessonDone(lesson, student, timeZone);
+  await markLessonDone(lesson, student, timeZone, undefined, taughtBy);
   res.json({ student: await studentResponse(student.id, me), lesson: lesson });
 }));
 
@@ -2493,6 +2526,10 @@ app.patch("/lessons/:id", wrap(async (req, res) => {
     if (["scheduled", "done", "cancelled"].indexOf(req.body.status) === -1) return res.status(400).json({ error: "Unknown status." });
     patch.status = req.body.status;
   }
+  // Who is paid for it: the owner may name them; otherwise the usual rule when it becomes done.
+  const chosen = await chosenTeacher(me, req.body.taughtBy);
+  if (chosen === null) return res.status(400).json({ error: "Choose a teacher of this school." });
+  const fallbackTeacher = await lessonTeacher(me, allowed, allowed.student ? await getStudent(allowed.student) : null);
   const timeZone = await appTimezone();
 
   // The lesson and its student's count are read and written in one transaction, so
@@ -2509,6 +2546,12 @@ app.patch("/lessons/:id", wrap(async (req, res) => {
     const change = Object.assign({}, patch);
     const flagged = req.body.alreadyCounted === undefined ? !!current.alreadyCounted : !!req.body.alreadyCounted;
     if (flagged !== !!current.alreadyCounted) change.alreadyCounted = flagged;
+    if ((change.status || current.status) === "done") {
+      if (chosen !== undefined) change.taughtBy = chosen;
+      else if (current.status !== "done") change.taughtBy = fallbackTeacher;
+    } else if (current.status === "done") {
+      change.taughtBy = FieldValue.delete();
+    }
     tx.update(lessonRef, change);
 
     // The package pays for a lesson that is done and was not already counted, so the
@@ -2716,7 +2759,7 @@ app.post("/day/done", wrap(async (req, res) => {
     // A lesson that was already counted in the package does not use a lesson up; an
     // empty package, or a lesson marked done meanwhile, is checked in the transaction.
     try {
-      await markLessonDone(lesson, student, timeZone, "day:" + dayKey(day));
+      await markLessonDone(lesson, student, timeZone, "day:" + dayKey(day), await lessonTeacher(me, lesson, student));
     } catch (e) {
       if (!(e instanceof Refused)) throw e;
       if (e.code !== "not-scheduled") skipped++;
@@ -3099,6 +3142,9 @@ app.post("/group-lessons/done", wrap(async (req, res) => {
   const wanted = wantedStudents(req.body);
   const targets = rows.filter((l) => l.status === "scheduled" && (!wanted || wanted.has(l.student)));
   if (!targets.length) return res.status(400).json({ error: "Those lessons are already marked done." });
+  const chosen = await chosenTeacher(me, req.body.taughtBy);
+  if (chosen === null) return res.status(400).json({ error: "Choose a teacher of this school." });
+  const taughtBy = chosen !== undefined ? chosen : defaultTeacher(me, group);
 
   const map = await studentsMap();
   const timeZone = await appTimezone();
@@ -3111,7 +3157,7 @@ app.post("/group-lessons/done", wrap(async (req, res) => {
     // and a lesson is left. It also leaves a lesson that was already counted in the
     // package at the same count, as a single lesson does.
     try {
-      await markLessonDone(lesson, student, timeZone);
+      await markLessonDone(lesson, student, timeZone, undefined, taughtBy);
     } catch (e) {
       if (!(e instanceof Refused)) throw e;
       if (e.code === "no-lessons") skipped.push(student.name);
@@ -3601,6 +3647,8 @@ app.get("/tutors", wrap(async (req, res) => {
       email: d.data().email || "",
       role: d.data().role,
       createdAt: iso(d.data().createdAt),
+      payRate: typeof d.data().payRate === "number" ? d.data().payRate : null,
+      groupPayRate: typeof d.data().groupPayRate === "number" ? d.data().groupPayRate : null,
       self: d.id === me.uid
     }));
   list.sort((a, b) => (a.self === b.self ? a.name.localeCompare(b.name) : a.self ? -1 : 1));
@@ -3642,6 +3690,186 @@ app.post("/tutors/:uid/reset-password", wrap(async (req, res) => {
   }
   res.json({ ok: true });
 }));
+
+/* ---------- teacher pay ---------- */
+
+// Lessons a teacher is paid for. A student no-show will join this list when it exists.
+const PAID_STATUSES = ["done"];
+const MAX_RATE = 100000;
+
+// A rate from the form: null when left empty, NaN when it is not a usable amount.
+function rateValue(value) {
+  if (value === undefined || value === null || String(value).trim() === "") return null;
+  const n = Number(String(value).replace(",", "."));
+  if (!isFinite(n) || n < 0 || n > MAX_RATE) return NaN;
+  return Math.round(n * 100) / 100;
+}
+
+// The owner sets a staff member's hourly rates: one for individual lessons, one for group
+// lessons. Each change is kept with its date, so earlier lessons keep the rate they had;
+// lessons from before the first rate use that first rate.
+app.post("/tutors/:uid/pay", wrap(async (req, res) => {
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const uid = req.params.uid;
+  if (!(await validStaffIds([uid], me.orgId)).length) return res.status(404).json({ error: "Staff member not found." });
+  const rate = rateValue(req.body.rate);
+  const groupRate = rateValue(req.body.groupRate);
+  if (Number.isNaN(rate) || Number.isNaN(groupRate)) {
+    return res.status(400).json({ error: "Enter each rate as an amount per hour, for example 50 or 62.5." });
+  }
+  const ref = db.collection("users").doc(uid);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const history = Array.isArray(snap.data().payRates) ? snap.data().payRates : [];
+    tx.update(ref, {
+      payRate: rate,
+      groupPayRate: groupRate,
+      payRates: history.concat([{ from: TS.now(), rate: rate, groupRate: groupRate }]).slice(-50)
+    });
+  });
+  res.json({ ok: true, payRate: rate, groupPayRate: groupRate });
+}));
+
+// The rate that applied at a moment: the latest change made before it, or the first one
+// for anything earlier. null when no rate was ever set.
+function rateAt(user, when, group) {
+  const list = (Array.isArray(user && user.payRates) ? user.payRates : [])
+    .map((r) => ({ at: toDate(r.from), rate: group ? r.groupRate : r.rate }))
+    .filter((r) => r.at)
+    .sort((a, b) => a.at - b.at);
+  if (!list.length) return null;
+  let pick = list[0];
+  for (const r of list) if (r.at.getTime() <= when.getTime()) pick = r;
+  return typeof pick.rate === "number" ? pick.rate : null;
+}
+
+// For lessons marked before "who taught" was recorded: the only teacher, or the owner when
+// nobody is assigned; "" when it cannot be told.
+function legacyTeacher(x, ownerUid) {
+  const list = Array.isArray(x && x.teachers) ? x.teachers.filter(Boolean) : [];
+  if (!list.length) return ownerUid;
+  return list.length === 1 ? list[0] : "";
+}
+
+// Pay for one month (?month=YYYY-MM, in the school's time zone). The owner gets every staff
+// member and the lessons nobody is set for; a teacher gets only their own.
+app.get("/pay", wrap(async (req, res) => {
+  const me = await requireStaff(req, res);
+  if (!me) return;
+  const settings = await appSettings();
+  const tz = settings.timezone;
+  const m = /^(\d{4})-(\d{2})$/.exec(String(req.query.month || ""));
+  const nowParts = zonedParts(new Date(), tz);
+  const year = m ? Number(m[1]) : Number(nowParts.year);
+  const month = m ? Number(m[2]) : Number(nowParts.month);
+  if (month < 1 || month > 12) return res.status(400).json({ error: "Choose a month." });
+  const from = zonedDate(year, month, 1, 0, 0, tz);
+  const to = zonedDate(month === 12 ? year + 1 : year, month === 12 ? 1 : month + 1, 1, 0, 0, tz);
+
+  const owner = isOwner(me);
+  const staffSnap = await db.collection("users").where("role", "in", ["tutor", "teacher"]).get();
+  const staff = {};
+  staffSnap.docs.forEach((d) => {
+    const u = d.data();
+    if (me.orgId && u.orgId && u.orgId !== me.orgId) return;
+    if (!owner && d.id !== me.uid) return;
+    staff[d.id] = Object.assign({ uid: d.id }, u);
+  });
+
+  const snap = await db.collection("lessons").where("start", ">=", TS.fromDate(from)).where("start", "<", TS.fromDate(to)).get();
+  const lessons = snap.docs.map((d) => Object.assign({ id: d.id }, d.data()))
+    .filter((l) => PAID_STATUSES.indexOf(l.status) !== -1 && (!me.orgId || !l.orgId || l.orgId === me.orgId));
+
+  // One group session is one paid lesson, however many members it has.
+  const map = await studentsMap();
+  const groupCache = {};
+  const items = [];
+  const sessions = {};
+  for (const l of lessons) {
+    const start = toDate(l.start);
+    if (!start) continue;
+    let who = typeof l.taughtBy === "string" ? l.taughtBy : null;
+    if (l.group) {
+      const key = l.group + "|" + start.getTime();
+      if (!sessions[key]) {
+        if (groupCache[l.group] === undefined) groupCache[l.group] = await getGroup(l.group);
+        const g = groupCache[l.group];
+        sessions[key] = { group: true, start: start, minutes: Number(l.duration) || 60, name: (g && g.name) || l.groupName || "Group",
+          who: who, fallback: legacyTeacher(g, ownerUidOf(staffSnap, me)), lessonIds: [] };
+        items.push(sessions[key]);
+      }
+      if (!sessions[key].who && who) sessions[key].who = who;
+      sessions[key].lessonIds.push(l.id);
+    } else {
+      const st = map[l.student];
+      items.push({ group: false, start: start, minutes: Number(l.duration) || 60, name: st ? st.name : "Student",
+        who: who, fallback: legacyTeacher(st, ownerUidOf(staffSnap, me)), lessonIds: [l.id], studentId: l.student });
+    }
+  }
+
+  const rows = {};
+  const unassigned = [];
+  items.sort((a, b) => a.start - b.start);
+  for (const it of items) {
+    const uid = it.who === null ? it.fallback : it.who;
+    if (!uid) {
+      if (owner) unassigned.push({ date: iso(it.start), name: it.name, group: it.group, minutes: it.minutes, lessonIds: it.lessonIds });
+      continue;
+    }
+    const u = staff[uid];
+    if (!u) continue; // another teacher's (hidden from a teacher), or an account removed since
+    if (!rows[uid]) {
+      rows[uid] = { uid: uid, name: u.name || u.email || "", role: u.role, self: uid === me.uid,
+        payRate: typeof u.payRate === "number" ? u.payRate : null, groupPayRate: typeof u.groupPayRate === "number" ? u.groupPayRate : null,
+        lessons: 0, groupLessons: 0, minutes: 0, amount: 0, unpriced: 0, lines: [] };
+    }
+    const r = rows[uid];
+    const rate = rateAt(u, it.start, it.group);
+    const amount = rate === null ? null : Math.round(rate * it.minutes / 60 * 100) / 100;
+    if (it.group) r.groupLessons += 1; else r.lessons += 1;
+    r.minutes += it.minutes;
+    if (amount === null) r.unpriced += 1; else r.amount = Math.round((r.amount + amount) * 100) / 100;
+    r.lines.push({ date: iso(it.start), name: it.name, group: it.group, minutes: it.minutes, rate: rate, amount: amount, lessonIds: it.lessonIds });
+  }
+  // A teacher with nothing this month still sees their own line.
+  if (!owner && !rows[me.uid] && staff[me.uid]) {
+    const u = staff[me.uid];
+    rows[me.uid] = { uid: me.uid, name: u.name || "", role: u.role, self: true,
+      payRate: typeof u.payRate === "number" ? u.payRate : null, groupPayRate: typeof u.groupPayRate === "number" ? u.groupPayRate : null,
+      lessons: 0, groupLessons: 0, minutes: 0, amount: 0, unpriced: 0, lines: [] };
+  }
+  const list = Object.keys(rows).map((k) => rows[k]).sort((a, b) => (a.self === b.self ? a.name.localeCompare(b.name) : a.self ? 1 : -1));
+  res.json({ month: year + "-" + String(month).padStart(2, "0"), currency: settings.currency, teachers: list, unassigned: owner ? unassigned : [] });
+}));
+
+// The owner says who taught lessons that are already paid (done): one lesson, or every
+// member's record of one group session. Body: { lessonIds: [...], taughtBy }.
+app.post("/pay/taught-by", wrap(async (req, res) => {
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const ids = Array.isArray(req.body.lessonIds) ? req.body.lessonIds.map((v) => cleanText(v, 60)).filter(Boolean).slice(0, 60) : [];
+  if (!ids.length) return res.status(400).json({ error: "Choose a lesson." });
+  const chosen = await chosenTeacher(me, req.body.taughtBy === undefined ? "" : req.body.taughtBy);
+  if (chosen === null) return res.status(400).json({ error: "Choose a teacher of this school." });
+  let changed = 0;
+  for (const id of ids) {
+    const l = await getLesson(id);
+    if (!l || PAID_STATUSES.indexOf(l.status) === -1) continue;
+    if (me.orgId && l.orgId && l.orgId !== me.orgId) continue;
+    await db.collection("lessons").doc(id).update({ taughtBy: chosen, updatedAt: TS.now() });
+    changed += 1;
+  }
+  if (!changed) return res.status(400).json({ error: "Only lessons marked done can be given a teacher." });
+  res.json({ ok: true, changed: changed });
+}));
+
+// The owner's uid, for lessons from before "who taught" was recorded with nobody assigned.
+function ownerUidOf(staffSnap, me) {
+  if (isOwner(me)) return me.uid;
+  const o = staffSnap.docs.find((d) => d.data().role === "tutor" && (!me.orgId || !d.data().orgId || d.data().orgId === me.orgId));
+  return o ? o.id : "";
+}
 
 app.delete("/tutors/:uid", wrap(async (req, res) => {
   const me = await requireTutor(req, res);
