@@ -28,7 +28,7 @@ function readStudentView() {
 // and dialog, and their clicks are ignored. The server refuses them in any case.
 const OWNER_ACTS = ["add-student", "edit-student", "package", "adjust", "archive-student", "restore-student",
   "delete-lesson", "skip-date", "restore-date", "toggle-paid", "pay-all", "record-payment", "edit-payment", "export",
-  "add-group", "group-edit", "group-package", "group-delete", "archive-group", "restore-group", "settings", "pay-assign", "pay-mark", "pay-unmark", "timeoff-approve", "timeoff-decline", "timeoff-cancel", "timeoff-cover"];
+  "add-group", "group-edit", "group-package", "group-delete", "archive-group", "restore-group", "settings", "pay-assign", "pay-mark", "pay-unmark", "pay-change", "timeoff-approve", "timeoff-decline", "timeoff-cancel", "timeoff-cover"];
 const OWNER_ONLY = OWNER_ACTS.map((a) => '[data-act="' + a + '"]')
   .concat(["[data-owner-only]", "[data-delete]", "[data-reset-password]", "[data-invite]", "[data-pay-box]",
     "[data-add-member]", "[data-remove-member]", "[data-delete-group]", "[data-save-call]"]).join(",");
@@ -1457,9 +1457,12 @@ export async function renderTutor(root, user, boot) {
 
   function payLinesHtml(t) {
     if (!t.lines.length) return '<p class="hint">No paid lessons this month.</p>';
-    return '<table class="log"><thead><tr><th>Date</th><th>Lesson</th><th class="num">Time</th><th class="num">Pay</th></tr></thead><tbody>' +
+    // The owner can say someone else taught a lesson (a substitute, or a mistake when marking).
+    return '<table class="log"><thead><tr><th>Date</th><th>Lesson</th><th class="num">Time</th><th class="num">Pay</th>' + (owner ? "<th></th>" : "") + "</tr></thead><tbody>" +
       t.lines.map((l) => "<tr><td>" + esc(fmtDate(new Date(l.date))) + "</td><td>" + esc(l.name) + (l.group ? " (group)" : "") + (l.lateCancel ? " (late cancel)" : l.noShow ? " (no-show)" : "") +
-        '</td><td class="num">' + l.minutes + " min</td><td class=\"num\">" + (l.amount === null ? "no rate" : esc(payMoney(l.amount))) + "</td></tr>").join("") +
+        '</td><td class="num">' + l.minutes + " min</td><td class=\"num\">" + (l.amount === null ? "no rate" : esc(payMoney(l.amount))) + "</td>" +
+        (owner ? '<td class="num"><button type="button" class="linkish" data-act="pay-change" data-uid="' + esc(t.uid) + '" data-ids="' + esc(l.lessonIds.join(",")) +
+          '" data-label="' + esc(fmtDate(new Date(l.date)) + " · " + l.name + (l.group ? " (group)" : "")) + '">Change</button></td>' : "") + "</tr>").join("") +
       "</tbody></table>";
   }
 
@@ -3719,6 +3722,26 @@ export async function renderTutor(root, user, boot) {
         toast(err.message, "error");
         btn.disabled = false;
       }
+    } else if (act === "pay-change") {
+      if (!state.staffLoaded) await loadStaff();
+      const current = btn.getAttribute("data-uid");
+      const ids = btn.getAttribute("data-ids").split(",");
+      const modal = openModal({
+        title: "Who taught this lesson?",
+        body: '<p class="hint" style="margin-bottom:12px">' + esc(btn.getAttribute("data-label")) + ". The pay moves to the teacher you choose; both teachers get a notice." +
+          (ids.length > 1 ? " This changes it for every member of the group session." : "") + "</p>" +
+          '<div class="field"><label for="tbWho">Taught by</label><select id="tbWho">' +
+          state.staff.map((x) => '<option value="' + esc(x.uid) + '"' + (x.uid === current ? " selected" : "") + ">" + esc((x.name || x.email) + (x.self ? " (you)" : "")) + "</option>").join("") +
+          "</select></div>",
+        submitLabel: "Save",
+        onSubmit: async (form) => {
+          const who = form.querySelector("#tbWho").value;
+          if (who !== current) await api("POST", "/api/pay/taught-by", { lessonIds: ids, taughtBy: who });
+          toast(who === current ? "No change" : "Saved");
+          modal.close();
+          loadReport();
+        }
+      });
     } else if (act === "pay-download") {
       downloadPay();
     } else if (act === "pay-mark" || act === "pay-unmark") {

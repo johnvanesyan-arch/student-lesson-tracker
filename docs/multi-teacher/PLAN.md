@@ -816,3 +816,10 @@ teacher. Ranking: not away at the same time, then fewest clashes with those less
 lessons in the period. Hourly: approved time off starting within 2 days with uncovered lessons warns
 the owners once. Limit: a student or group holds one cover entry per substitute, so time-off cover by
 someone already covering a different period replaces that entry (existing cover-all behaviour).
+
+**Changing who taught (18 Dec 2026).** Every line in the owner's Teacher pay has "Change": the owner
+picks any staff member of the school and the lesson (or every member's record of a group session)
+moves to that teacher's pay (`POST /pay/taught-by`, owner only, done lessons only). The teacher who
+loses the lesson and the one who gets it are notified (not the owner, and nobody when nothing changes).
+Lessons from before "who taught" was recorded have no previous teacher stored, so only the new one is
+told. A month already recorded as paid is not locked: its badge shows the difference.

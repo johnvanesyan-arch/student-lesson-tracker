@@ -4185,14 +4185,42 @@ app.post("/pay/taught-by", wrap(async (req, res) => {
   const chosen = await chosenTeacher(me, req.body.taughtBy === undefined ? "" : req.body.taughtBy);
   if (chosen === null) return res.status(400).json({ error: "Choose a teacher of this school." });
   let changed = 0;
+  let first = null;
+  const before = new Set();
   for (const id of ids) {
     const l = await getLesson(id);
     if (!l || PAID_STATUSES.indexOf(l.status) === -1) continue;
     if (me.orgId && l.orgId && l.orgId !== me.orgId) continue;
+    if (typeof l.taughtBy === "string" && l.taughtBy !== chosen) before.add(l.taughtBy);
+    if (!first) first = l;
     await db.collection("lessons").doc(id).update({ taughtBy: chosen, updatedAt: TS.now() });
     changed += 1;
   }
   if (!changed) return res.status(400).json({ error: "Only lessons marked done can be given a teacher." });
+  // The teachers whose pay this moves are told: whoever had the lesson, and whoever gets it.
+  const lost = Array.from(before).filter((u) => u && u !== me.uid);
+  const gained = before.size && chosen && chosen !== me.uid ? [chosen] : [];
+  if (lost.length || gained.length) {
+    const timeZone = await appTimezone();
+    const when = new Intl.DateTimeFormat("en-GB", { timeZone: timeZone, day: "numeric", month: "short", year: "numeric" }).format(toDate(first.start));
+    let what = first.groupName || "";
+    if (!what) {
+      const st = await db.collection("students").doc(first.student || "-").get();
+      what = st.exists ? st.data().name || "a student" : "a student";
+    }
+    const nameOf = async (uid) => {
+      if (!uid) return "nobody yet";
+      const u = await db.collection("users").doc(uid).get();
+      return u.exists ? u.data().name || u.data().email || "another teacher" : "another teacher";
+    };
+    const toName = await nameOf(chosen);
+    for (const uid of lost) {
+      await notifyUser(uid, { type: "pay", title: "Lesson moved off your pay", body: when + " · " + what + ": now counted as taught by " + toName + "." });
+    }
+    for (const uid of gained) {
+      await notifyUser(uid, { type: "pay", title: "Lesson added to your pay", body: when + " · " + what + ": now counted as taught by you." });
+    }
+  }
   res.json({ ok: true, changed: changed });
 }));
 

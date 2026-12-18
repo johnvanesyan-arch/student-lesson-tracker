@@ -1157,3 +1157,37 @@ test("time off: owner adds it (approved at once), only for this school; uncovere
   assert.equal((await get("timeOff/" + p.body.id)).status, "withdrawn");
   assert.equal((await call("tB", "GET", "/time-off")).body.items.length, 0);
 });
+
+/* ---------- changing who taught ---------- */
+
+test("who taught: owner moves a marked lesson to another teacher; pay follows; both teachers are told", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  const now = new Date();
+  const month = now.getUTCFullYear() + "-" + String(now.getUTCMonth() + 1).padStart(2, "0");
+  await db.doc("lessons/lB").update({ start: Timestamp.fromDate(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 12, 10))) });
+  await call("owner", "POST", "/tutors/tA/pay", { rate: 60 });
+  await call("owner", "POST", "/tutors/tB/pay", { rate: 50 });
+  assert.equal((await call("tB", "POST", "/students/sB/lesson-done", { lessonId: "lB" })).status, 200);
+  assert.equal((await get("lessons/lB")).taughtBy, "tB");
+
+  assert.equal((await call("tB", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tA" })).status, 403);
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tX" })).status, 400);
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tA" })).status, 200);
+  assert.equal((await get("lessons/lB")).taughtBy, "tA");
+
+  const p = (await call("owner", "GET", "/pay?month=" + month)).body.teachers;
+  assert.equal(p.find((t) => t.uid === "tA").amount, 60);
+  assert.equal((p.find((t) => t.uid === "tB") || { amount: 0 }).amount, 0);
+  const notes = async (uid) => (await db.collection("notifications").where("user", "==", uid).where("type", "==", "pay").get()).docs.map((d) => d.data().title);
+  assert.deepEqual(await notes("tB"), ["Lesson moved off your pay"]);
+  assert.deepEqual(await notes("tA"), ["Lesson added to your pay"]);
+
+  // Saving the same teacher again tells nobody.
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tA" })).status, 200);
+  assert.equal((await notes("tA")).length, 1);
+  // Moving it to the owner: only the teacher who loses it is told.
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "owner" })).status, 200);
+  assert.deepEqual((await notes("tA")).sort(), ["Lesson added to your pay", "Lesson moved off your pay"]);
+  assert.equal((await notes("tA")).length, 2);
+  assert.equal((await db.collection("notifications").where("user", "==", "owner").where("type", "==", "pay").get()).size, 0);
+});
