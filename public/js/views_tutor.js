@@ -1911,7 +1911,7 @@ export async function renderTutor(root, user, boot) {
   function openTimeOff() {
     const today = new Date();
     const iso = (d) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
-    const who = owner ? '<div class="field"><label for="toWho">Who</label><select id="toWho">' +
+    const who = owner ? '<div class="field"><label for="toWho">Who</label><select id="toWho" required><option value="">Choose who is away</option>' +
       state.staff.map((t) => '<option value="' + esc(t.uid) + '">' + esc((t.name || t.email) + (t.self ? " (you)" : "")) + "</option>").join("") + "</select></div>" : "";
     const modal = openModal({
       title: owner ? "Add time off" : "Ask for time off",

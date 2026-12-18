@@ -1034,6 +1034,29 @@ function lessonResponsible(l, holder, owners) {
   return own.length ? Array.from(new Set(own)) : owners;
 }
 
+// Who was responsible for each lesson of the last three days that is still unmarked, stored on the
+// lesson as `responsible` ([] = the owners). Runs every hour before ended cover is taken off the
+// record, so a substitute stays responsible for the lessons they covered after the cover ends.
+async function stampResponsible(map) {
+  const now = Date.now();
+  const snap = await db.collection("lessons").where("status", "==", "scheduled")
+    .where("start", ">=", TS.fromDate(new Date(now - 3 * 86400000))).where("start", "<", TS.fromDate(new Date(now))).get();
+  const groups = {};
+  const ops = [];
+  for (const d of snap.docs) {
+    const l = d.data();
+    if (Array.isArray(l.responsible) || !toDate(l.start)) continue;
+    let holder = map[l.student] || null;
+    if (l.group) {
+      if (groups[l.group] === undefined) groups[l.group] = await getGroup(l.group);
+      holder = groups[l.group];
+    }
+    const who = holder ? lessonResponsible(l, holder, []) : [];
+    ops.push((batch) => batch.update(d.ref, { responsible: who }));
+  }
+  await commitChunks(ops);
+}
+
 async function unmarkedReminders(timeZone) {
   const now = new Date();
   const p = zonedParts(now, timeZone);
@@ -1072,7 +1095,8 @@ async function unmarkedReminders(timeZone) {
     const key = l.group ? "g:" + l.group + ":" + start.getTime() : "s:" + l.id;
     if (!entries[key]) {
       entries[key] = { start: start, label: l.group ? (l.groupName || (holder && holder.name) || "Group") : (student ? student.name : "a lesson"),
-        who: lessonResponsible(l, holder, ownersByOrg[org]), owners: ownersByOrg[org], refs: [], reminded: true, pending: false };
+        who: Array.isArray(l.responsible) ? (l.responsible.length ? l.responsible : ownersByOrg[org]) : lessonResponsible(l, holder, ownersByOrg[org]),
+        owners: ownersByOrg[org], refs: [], reminded: true, pending: false };
     }
     entries[key].refs.push(l.ref);
     if (!l.markReminderAt) entries[key].reminded = false;
@@ -1166,6 +1190,9 @@ async function runHourly(timeZone) {
   for (const s of students) {
     if (s.archived) await cancelForArchive(s.id);
   }
+
+  // Before ended cover is taken off: who was responsible for the lessons that just happened.
+  try { await stampResponsible(map); } catch (e) { console.error("responsible stamp failed", e); }
 
   // Cover that has ended is taken off, cover whose start date has come is let in, and who may
   // see the student is worked out again (PLAN section 11). Done first, so the lessons made below
@@ -2460,6 +2487,36 @@ function coversSpan(entry, from, until) {
   return toDate(entry.until).getTime() >= until.getTime() && (!start || (from && start.getTime() <= from.getTime()));
 }
 
+// The substitute may already cover this student or group for some period. Their new entry for
+// `from`..`until` either is already inside it ("same"), joins it into one entry when the two
+// overlap or touch ("next"), or is a different period, which is left as it is ("skip").
+function mergeCoverEntry(current, by, from, until, absent, now) {
+  const mine = current.find((c) => c.uid === by);
+  const rest = current.filter((c) => c.uid !== by);
+  if (!mine) return { next: rest.concat([Object.assign(coverEntry(by, until, null, from), { for: absent })]), added: true };
+  if (coversSpan(mine, from, until)) return { same: true };
+  const oldStart = Math.max(msOf(mine.from), now);
+  const oldEnd = msOf(mine.until);
+  const newStart = from ? from.getTime() : now;
+  if (newStart > oldEnd || oldStart > until.getTime()) return { skip: "already covered by them for another period" };
+  const start = Math.min(oldStart, newStart);
+  const end = Math.max(oldEnd, until.getTime());
+  if (end - start > COVER_MAX_DAYS * 86400000) return { skip: "together with their other cover it would be longer than " + COVER_MAX_DAYS + " days" };
+  const entry = coverEntry(by, new Date(end), null, start > now ? new Date(start) : null);
+  entry.for = mine.for || absent;
+  return { next: rest.concat([entry]) };
+}
+
+// Owners teach the students and groups that have no teachers of their own.
+function hasNoTeachers(x) {
+  return !(Array.isArray(x && x.teachers) && x.teachers.some((u) => typeof u === "string" && u));
+}
+
+async function isOwnerUid(uid) {
+  const snap = await db.collection("users").doc(uid).get();
+  return snap.exists && snap.data().role === "tutor";
+}
+
 // Cover for all of one teacher's own students at once (a teacher away for a while), or end it.
 // Body: { by, until } or { by, end: true }. Covers the students whose own teachers include :uid
 // and the groups whose teachers include :uid.
@@ -2479,10 +2536,13 @@ async function coverAll(me, absent, by, untilValue, fromValue, end) {
   // Adding: the absent teacher's own non-archived students and groups. Ending: those, archived
   // ones too, and anything still carrying cover made for this absence (`for`), even where the
   // absent teacher is no longer a teacher.
+  // An owner who is away: their own students and groups are those with no teachers.
+  const absentOwner = await isOwnerUid(absent);
+  const teaches = (x) => listHas(x.teachers, absent) || (absentOwner && hasNoTeachers(x));
   const madeFor = (x) => (Array.isArray(x.cover) ? x.cover : []).some((c) => c && c.uid === by && c.for === absent);
   const inScope = (x) => (!me.orgId || !x.orgId || x.orgId === me.orgId) &&
-    (end ? (listHas(x.teachers, absent) || madeFor(x)) : (listHas(x.teachers, absent) && !x.archived));
-  const snap = end ? await db.collection("students").get()
+    (end ? (teaches(x) || madeFor(x)) : (teaches(x) && !x.archived));
+  const snap = end || absentOwner ? await db.collection("students").get()
     : await db.collection("students").where("teachers", "array-contains", absent).get();
   const students = snap.docs.map((d) => Object.assign({ id: d.id }, d.data())).filter(inScope);
   const changed = [];
@@ -2495,18 +2555,18 @@ async function coverAll(me, absent, by, untilValue, fromValue, end) {
       if (next.length === current.length) continue;
     } else {
       if (listHas(st.teachers, by)) { skipped.push({ id: st.id, name: st.name, reason: "already their teacher" }); continue; }
-      const mine = current.find((c) => c.uid === by);
-      if (mine && coversSpan(mine, from, until)) continue; // already covered at least that long
-      next = current.filter((c) => c.uid !== by);
-      if (next.length >= COVER_MAX_ENTRIES) { skipped.push({ id: st.id, name: st.name, reason: "already has " + COVER_MAX_ENTRIES + " cover teachers" }); continue; }
-      next.push(Object.assign(coverEntry(by, until, null, from), { for: absent }));
+      const m = mergeCoverEntry(current, by, from, until, absent, now);
+      if (m.same) continue; // already covered for at least that time
+      if (m.skip) { skipped.push({ id: st.id, name: st.name, reason: m.skip }); continue; }
+      if (m.added && m.next.length > COVER_MAX_ENTRIES) { skipped.push({ id: st.id, name: st.name, reason: "already has " + COVER_MAX_ENTRIES + " cover teachers" }); continue; }
+      next = m.next;
     }
     await db.collection("students").doc(st.id).update({ cover: next, updatedAt: TS.now() });
     await restampStudent(st.id);
     changed.push({ id: st.id, name: st.name });
   }
 
-  const groupsSnap = end ? await db.collection("groups").get()
+  const groupsSnap = end || absentOwner ? await db.collection("groups").get()
     : await db.collection("groups").where("teachers", "array-contains", absent).get();
   const groups = groupsSnap.docs.map((d) => Object.assign({ id: d.id }, d.data())).filter(inScope);
   const changedGroups = [];
@@ -2518,11 +2578,11 @@ async function coverAll(me, absent, by, untilValue, fromValue, end) {
       if (next.length === current.length) continue;
     } else {
       if (listHas(g.teachers, by)) { skipped.push({ id: g.id, name: g.name, group: true, reason: "already teaches the group" }); continue; }
-      const mine = current.find((c) => c.uid === by);
-      if (mine && coversSpan(mine, from, until)) continue;
-      next = current.filter((c) => c.uid !== by);
-      if (next.length >= COVER_MAX_ENTRIES) { skipped.push({ id: g.id, name: g.name, group: true, reason: "already has " + COVER_MAX_ENTRIES + " cover teachers" }); continue; }
-      next.push(Object.assign(coverEntry(by, until, null, from), { for: absent }));
+      const m = mergeCoverEntry(current, by, from, until, absent, now);
+      if (m.same) continue;
+      if (m.skip) { skipped.push({ id: g.id, name: g.name, group: true, reason: m.skip }); continue; }
+      if (m.added && m.next.length > COVER_MAX_ENTRIES) { skipped.push({ id: g.id, name: g.name, group: true, reason: "already has " + COVER_MAX_ENTRIES + " cover teachers" }); continue; }
+      next = m.next;
     }
     await db.collection("groups").doc(g.id).update({ cover: next, updatedAt: TS.now() });
     await restampMany(Array.isArray(g.members) ? g.members : []);
@@ -2591,9 +2651,19 @@ async function timeOffImpact(t, staff, others) {
   const from = toDate(t.from);
   const until = toDate(t.until);
   const snap = await db.collection("lessons").where("start", ">=", TS.fromDate(from)).where("start", "<", TS.fromDate(until)).get();
+  // A group session has one record per member: it is counted once.
+  const seen = new Set();
   const all = snap.docs.map((d) => Object.assign({ id: d.id }, d.data()))
-    .filter((l) => l.status === "scheduled" && (!t.orgId || !l.orgId || l.orgId === t.orgId));
+    .filter((l) => l.status === "scheduled" && (!t.orgId || !l.orgId || l.orgId === t.orgId))
+    .filter((l) => {
+      const key = l.group ? "g:" + l.group + ":" + msOf(l.start) : "s:" + l.id;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   const map = await studentsMap();
+  // An owner who is away teaches the students and groups that have no teachers.
+  const absentOwner = await isOwnerUid(t.uid);
   const groups = {};
   const lessons = [];
   for (const l of all) {
@@ -2602,9 +2672,9 @@ async function timeOffImpact(t, staff, others) {
       if (groups[l.group] === undefined) groups[l.group] = await getGroup(l.group);
       owner = groups[l.group];
     } else owner = map[l.student];
-    if (!owner || !listHas(owner.teachers, t.uid)) continue;
+    if (!owner || !(listHas(owner.teachers, t.uid) || (absentOwner && hasNoTeachers(owner)))) continue;
     const at = msOf(l.start);
-    const shared = !l.group && owner.teachers.some((u) => u && u !== t.uid);
+    const shared = !l.group && Array.isArray(owner.teachers) && owner.teachers.some((u) => u && u !== t.uid);
     lessons.push({ id: l.id, start: at, end: at + (Number(l.duration) || 60) * 60000, group: l.group || "",
       name: l.group ? (owner.name || l.groupName || "Group") : (owner.name || "Student"),
       covered: coveredAt(owner, t.uid, at) || shared });
@@ -2890,6 +2960,7 @@ app.patch("/lessons/:id", wrap(async (req, res) => {
     const start = toDate(req.body.start);
     if (!start) return res.status(400).json({ error: "Choose a valid date and time." });
     patch.start = TS.fromDate(start);
+    patch.responsible = FieldValue.delete();
     newStart = start;
   }
   if (req.body.duration !== undefined) patch.duration = int(req.body.duration, 10, 240) || 60;
@@ -3101,7 +3172,10 @@ app.post("/lessons/:id/decision", wrap(async (req, res) => {
   }
   const patch = { requestStatus: approve ? "approved" : "declined", updatedAt: TS.now() };
   if (approve && lesson.requestLate) patch.lateWaived = true;
-  if (approve && lesson.requestType === "reschedule" && lesson.requestStart) patch.start = lesson.requestStart;
+  if (approve && lesson.requestType === "reschedule" && lesson.requestStart) {
+    patch.start = lesson.requestStart;
+    patch.responsible = FieldValue.delete();
+  }
   if (approve && lesson.requestType === "cancel") patch.status = "cancelled";
   await db.collection("lessons").doc(lesson.id).update(patch);
   const updated = await getLesson(lesson.id);

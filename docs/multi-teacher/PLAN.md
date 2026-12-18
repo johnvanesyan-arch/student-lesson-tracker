@@ -861,3 +861,16 @@ directly also takes them off that group's list. A place opening (member removed,
 size raised) notifies the owners once per opening, naming who is first. The group card shows "N
 waiting" to the owner; deleting a group or a student removes their entries. Order is first come, first
 served; there is no reordering.
+
+### Review fixes before the deploy (Dec 2026)
+
+- Cover-all and time-off cover no longer replace cover the substitute already has for another
+  period: an overlapping or touching entry is joined into one; a separate period is left as it is
+  and the student or group is reported as skipped.
+- Time off counts a group session once (not once per member) in its counts, warnings and the
+  ranking of who could cover.
+- Time off for an owner covers the owner's own students and groups (those with no teachers).
+- Every hour, before ended cover is taken off, still-unmarked lessons of the last three days get
+  `responsible` (the uids responsible at the lesson's start; [] = owners). Unmarked reminders use
+  it, so a substitute is still reminded after the cover has ended. Moving a lesson clears it.
+- Add time off: the owner must choose who is away (no default).

@@ -1366,3 +1366,82 @@ test("waiting list: owner only; students and enquiries; a freed place tells the 
   assert.equal((await call("owner", "POST", "/groups/g/waitlist/" + eli + "/remove", {})).status, 200);
   assert.equal((await call("owner", "POST", "/groups/g/waitlist/" + eli + "/remove", {})).status, 404);
 });
+
+/* ---------- review fixes ---------- */
+
+test("time off: a group session counts once; cover the substitute has for another period is kept, an overlapping one is joined", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  // sB joins group g: the session at +24 h now has two member records.
+  await db.doc("groups/g").update({ members: ["sA", "sB"] });
+  await db.doc("lessons/lB_group").set({ student: "sB", user: "", orgId: "org1", teacherIds: ["tB"], status: "scheduled", start: (await get("lessons/lA_group")).start,
+    duration: 60, source: "group", group: "g", groupName: "G", note: "", requestStatus: "" });
+  const dayStartIso = (n) => Timestamp.fromDate(new Date(dayIso(n) + "T00:00:00.000Z"));
+  // tA already covers sB later on (days 20 to 25), and the group from day 2 to day 6.
+  await db.doc("students/sB").update({ cover: [{ uid: "tA", from: dayStartIso(20), until: dayStartIso(25), for: "tB" }] });
+  await db.doc("groups/g").update({ cover: [{ uid: "tA", from: dayStartIso(2), until: dayStartIso(6), for: "tB" }] });
+
+  const r = await call("owner", "POST", "/time-off", { uid: "tB", firstDay: dayIso(0), lastDay: dayIso(3) });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const item = (await call("owner", "GET", "/time-off")).body.items.find((x) => x.id === r.body.id);
+  assert.deepEqual([item.lessons, item.uncovered], [2, 2]);
+  assert.deepEqual(item.uncoveredLessons.map((l) => l.name).sort(), ["G", "sB"]);
+
+  const c = await call("owner", "POST", "/time-off/" + r.body.id + "/cover", { by: "tA" });
+  assert.equal(c.status, 200, JSON.stringify(c.body));
+  // sB: the later cover is untouched and reported as skipped.
+  const sB = await get("students/sB");
+  assert.equal(sB.cover.length, 1);
+  assert.equal(sB.cover[0].from.toMillis(), dayStartIso(20).toMillis());
+  assert.equal(sB.cover[0].until.toMillis(), dayStartIso(25).toMillis());
+  assert.deepEqual(c.body.skipped.map((x) => x.id), ["sB"]);
+  // g: one entry from now (no start date) to the later end of the two.
+  const g = await get("groups/g");
+  assert.equal(g.cover.length, 1);
+  assert.equal(g.cover[0].from, undefined);
+  assert.equal(g.cover[0].until.toMillis(), dayStartIso(6).toMillis());
+});
+
+test("time off for the owner: their own students' lessons count, and cover goes to their own students only", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  const r = await call("owner", "POST", "/time-off", { firstDay: dayIso(0), lastDay: dayIso(2) });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal((await get("timeOff/" + r.body.id)).uid, "owner");
+  const item = (await call("owner", "GET", "/time-off")).body.items.find((x) => x.id === r.body.id);
+  assert.deepEqual([item.lessons, item.uncovered], [1, 1]); // lO (sO has no teachers)
+  const c = await call("owner", "POST", "/time-off/" + r.body.id + "/cover", { by: "tA" });
+  assert.equal(c.status, 200, JSON.stringify(c.body));
+  assert.deepEqual((await get("students/sO")).cover.map((x) => x.uid), ["tA"]);
+  assert.ok((await get("students/sO")).teacherIds.includes("tA"));
+  assert.equal((await get("students/sB")).cover.length, 0);
+  assert.equal((await get("groups/g")).cover, undefined);
+});
+
+test("who taught: giving a lesson nobody was set for to a teacher tells that teacher", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  await db.doc("lessons/lB").update({ status: "done", taughtBy: "" });
+  const notes = async (uid) => (await db.collection("notifications").where("user", "==", uid).where("type", "==", "pay").get()).docs.map((d) => d.data().title);
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tA" })).status, 200);
+  assert.deepEqual(await notes("tA"), ["Lesson added to your pay"]);
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tA" })).status, 200);
+  assert.equal((await notes("tA")).length, 1);
+});
+
+test("unmarked lessons: the substitute is reminded about a lesson they covered even after the cover has ended", async () => {
+  const sent = async (uid) => (await db.collection("notifications").where("user", "==", uid).where("type", "==", "unmarked").get()).docs.map((d) => d.data());
+  const tz = zoneWithHour(10, 22);
+  const h = Number(new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "2-digit", hour12: false }).format(new Date())) % 24;
+  await db.doc("lessons/lA_own").update({ start: at(-(h + 3)) }); // sA (tA), yesterday evening school time
+  await db.doc("students/sA").update({ cover: [{ uid: "tB", from: at(-120), until: at(5) }] });
+  // An hourly run while the cover still runs (before 9 am: no reminders yet).
+  await call("owner", "POST", "/settings/timezone", { timezone: zoneWithHour(0, 8) });
+  await call("owner", "POST", "/scheduler/run");
+  assert.deepEqual((await get("lessons/lA_own")).responsible, ["tB"]);
+  // The cover ends; the next morning's run takes it off and sends the reminder.
+  await db.doc("students/sA").update({ cover: [{ uid: "tB", from: at(-120), until: at(-0.5) }] });
+  await call("owner", "POST", "/settings/timezone", { timezone: tz });
+  await call("owner", "POST", "/scheduler/run");
+  assert.equal((await get("students/sA")).cover.length, 0);
+  assert.equal((await sent("tB")).length, 1);
+  assert.match((await sent("tB"))[0].body, /sA/);
+  assert.equal((await sent("tA")).length, 0);
+});
