@@ -591,8 +591,11 @@ means straight away, and no `from` is stored for a start that is not ahead.
 - Limits: the start can be at most 90 days ahead, and the cover lasts at most 90 days from its start.
 - The hourly scheduler restamps a student (or a group's members) when an entry's start has come and the
   cover teacher is not yet in `teacherIds`, so access begins within an hour of midnight that day.
-- The cover teacher is told once, when the cover is saved ("From … until …"); there is no second
-  notice on the start day. Clash checks count cover only once it has started.
+- The cover teacher is told when the cover is saved ("From … until …"), and again on the start day:
+  the hourly scheduler sends "Your cover starts today" once per cover teacher and start date, listing
+  every student and group it covers. It waits until 7 am in the school's time zone so nobody is woken
+  at midnight, and only for a start in the last 24 hours. Clash checks count cover only once it has
+  started.
 
 ---
 

@@ -402,6 +402,48 @@ test("cover with a later start: nothing changes until the start, then the schedu
   assert.equal((await call("tA", "PATCH", "/lessons/lB", { note: "covering" })).status, 200);
 });
 
+// A fixed-offset zone where the hour right now is in [lo, hi).
+function zoneWithHour(lo, hi) {
+  for (let off = -12; off <= 14; off++) {
+    const tz = off === 0 ? "Etc/GMT" : "Etc/GMT" + (off > 0 ? "-" : "+") + Math.abs(off); // Etc signs are reversed
+    const h = Number(new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "2-digit", hour12: false }).format(new Date())) % 24;
+    if (h >= lo && h < hi) return tz;
+  }
+  throw new Error("no zone with hour in " + lo + "-" + hi);
+}
+
+test("cover start reminder: sent once on the start day, from 7 am, listing everything it covers", async () => {
+  await makeUser("tC", "teacher", "org1");
+  const starts = async () => (await db.collection("notifications").where("user", "==", "tC").get()).docs
+    .map((d) => d.data()).filter((n) => n.title === "Your cover starts today");
+  const started = { uid: "tC", until: at(100), from: at(-1), for: "tB" };
+  await db.doc("students/sB").update({ cover: [started] });
+  await db.doc("groups/g").update({ cover: [started] });
+
+  // Before 7 am school time: access starts, the reminder waits.
+  assert.equal((await call("owner", "POST", "/settings/timezone", { timezone: zoneWithHour(0, 6) })).status, 200);
+  await call("owner", "POST", "/scheduler/run");
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tB", "tC"]);
+  assert.equal((await starts()).length, 0);
+
+  // From 7 am: one reminder naming the student and the group; later runs do not repeat it.
+  assert.equal((await call("owner", "POST", "/settings/timezone", { timezone: zoneWithHour(8, 22) })).status, 200);
+  await call("owner", "POST", "/scheduler/run");
+  await call("owner", "POST", "/scheduler/run");
+  const got = await starts();
+  assert.equal(got.length, 1);
+  assert.match(got[0].body, /sB/);
+  assert.match(got[0].body, /G/);
+
+  // Cover without a start date, or a start more than a day ago, gets no reminder.
+  await clearAll(); await seed(); await makeUser("tC", "teacher", "org1");
+  await call("owner", "POST", "/settings/timezone", { timezone: zoneWithHour(8, 22) });
+  await db.doc("students/sB").update({ cover: [{ uid: "tC", until: at(100) }] });
+  await db.doc("groups/g").update({ cover: [{ uid: "tC", until: at(100), from: at(-30) }] });
+  await call("owner", "POST", "/scheduler/run");
+  assert.equal((await starts()).length, 0);
+});
+
 test("cover start: bad dates are refused; a start in the past or today means now", async () => {
   const day = 86400000;
   const iso = (ms) => new Date(Date.now() + ms).toISOString();

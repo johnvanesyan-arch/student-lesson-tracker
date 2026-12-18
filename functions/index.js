@@ -1043,10 +1043,12 @@ async function runHourly(timeZone) {
   // Cover that has ended is taken off, cover whose start date has come is let in, and who may
   // see the student is worked out again (PLAN section 11). Done first, so the lessons made below
   // carry the right list.
+  const coverStarts = {};
   for (const s of students) {
     const cover = Array.isArray(s.cover) ? s.cover : [];
     if (!cover.length) continue;
     const live = liveCover(s);
+    if (!s.archived) noteCoverStarts(live, s.name, coverStarts);
     const starting = coverStarting(live, [s]);
     if (live.length === cover.length && !starting) continue;
     // Restamp first (computeTeacherIds already leaves ended and future entries out), then remove
@@ -1066,6 +1068,7 @@ async function runHourly(timeZone) {
     const cover = Array.isArray(g.cover) ? g.cover : [];
     if (cover.length) {
       const live = liveCover(g);
+      if (!g.archived) noteCoverStarts(live, g.name || "a group", coverStarts);
       const members = Array.from(new Set(Array.isArray(g.members) ? g.members : []));
       const starting = coverStarting(live, members.map((id) => map[id]).filter(Boolean));
       if (live.length !== cover.length || starting) {
@@ -1085,6 +1088,7 @@ async function runHourly(timeZone) {
   for (const s of students) {
     await generateForStudent(s, timeZone);
   }
+  await sendCoverStarts(coverStarts, timeZone);
   await packageAlerts(students);
 }
 
@@ -2146,6 +2150,41 @@ function coverStarting(live, students) {
     const from = toDate(c.from);
     return from && from.getTime() <= now && students.some((st) => !listHas(st.teacherIds, c.uid));
   });
+}
+
+// Cover with a start date that came in the last day: one reminder per cover teacher and start,
+// listing every student and group it covers. The dedupe key makes it once only, even though
+// the scheduler sees the same entries every hour until they end.
+const COVER_START_WINDOW = 86400000;
+
+function noteCoverStarts(live, name, bucket) {
+  const now = Date.now();
+  live.forEach((c) => {
+    const from = toDate(c.from);
+    if (!from || from.getTime() > now || from.getTime() <= now - COVER_START_WINDOW) return;
+    const key = c.uid + ":" + from.getTime();
+    if (!bucket[key]) bucket[key] = { uid: c.uid, from: from, until: toDate(c.until), names: [] };
+    if (bucket[key].until < toDate(c.until)) bucket[key].until = toDate(c.until);
+    bucket[key].names.push(name || "a student");
+  });
+}
+
+// Not before this hour of the school's day, so nobody is woken at midnight when cover begins;
+// a later hourly run sends it, still within the window.
+const COVER_START_NOTICE_HOUR = 7;
+
+async function sendCoverStarts(bucket, timeZone, now) {
+  const hour = Number(zonedParts(now || new Date(), timeZone).hour) % 24;
+  if (hour < COVER_START_NOTICE_HOUR) return;
+  for (const key of Object.keys(bucket)) {
+    const b = bucket[key];
+    await notifyUser(b.uid, {
+      type: "schedule",
+      title: "Your cover starts today",
+      body: "Until " + whenText(b.until, timeZone) + ": " + b.names.join(", ") + ". They are in your list now.",
+      dedupeKey: "coverstart:" + key
+    });
+  }
 }
 
 // "Until 5 Jan" or "From 2 Jan until 5 Jan", for cover notices.
