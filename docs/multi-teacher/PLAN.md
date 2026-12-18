@@ -582,6 +582,18 @@ What a group substitute does *not* get: the members' individual lessons (those s
 student's own teachers and cover), their links and materials (`teachesStudent`), or the group's call
 link (owner only, as for the group's own teachers).
 
+**Start date (added 18 Dec 2026).** A cover entry may carry `from` (the start of the chosen day), for
+an absence known in advance. Student, group and "Cover all" forms have a "Starting on" field; today
+means straight away, and no `from` is stored for a start that is not ahead.
+- `activeCover` counts an entry only from `from` on; `liveCover` (not ended, started or not) is what is
+  kept on the record and what the app sends back when the list is edited, so a planned entry is never
+  dropped by an edit.
+- Limits: the start can be at most 90 days ahead, and the cover lasts at most 90 days from its start.
+- The hourly scheduler restamps a student (or a group's members) when an entry's start has come and the
+  cover teacher is not yet in `teacherIds`, so access begins within an hour of midnight that day.
+- The cover teacher is told once, when the cover is saved ("From … until …"); there is no second
+  notice on the start day. Clash checks count cover only once it has started.
+
 ---
 
 ## 11b. Merged with the live code (17 Dec 2026)

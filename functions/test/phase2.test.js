@@ -371,6 +371,92 @@ test("owner sets cover: the substitute sees and teaches the student, is told onc
   assert.equal((await call("tA", "GET", "/students/sB")).status, 404);
 });
 
+test("cover with a later start: nothing changes until the start, then the scheduler lets them in", async () => {
+  const day = 86400000;
+  const from = new Date(Date.now() + 3 * day).toISOString();
+  const until = new Date(Date.now() + 10 * day).toISOString();
+  const r = await call("owner", "POST", "/students/sB/cover", { cover: [{ uid: "tA", until: until, from: from }] });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.cover[0].from, from);
+  const s = await get("students/sB");
+  assert.equal(s.cover[0].from.toDate().toISOString(), from);
+  assert.deepEqual(s.teacherIds, ["tB"]); // not yet
+  assert.equal((await call("tA", "GET", "/students/sB")).status, 404);
+  const notes = (await db.collection("notifications").where("user", "==", "tA").get()).docs.map((d) => d.data().body);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /^From .* until /);
+
+  // Saving the same list again keeps the start and does not notify again; the scheduler waits too.
+  assert.equal((await call("owner", "POST", "/students/sB/cover", { cover: [{ uid: "tA", until: until, from: from }] })).status, 200);
+  await call("owner", "POST", "/scheduler/run");
+  assert.ok((await get("students/sB")).cover[0].from);
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tB"]);
+  assert.equal((await db.collection("notifications").where("user", "==", "tA").get()).size, 1);
+
+  // The start date comes: the next scheduler run restamps the student and the lessons.
+  await db.doc("students/sB").update({ cover: [{ uid: "tA", until: at(240), from: at(-0.5) }] });
+  await call("owner", "POST", "/scheduler/run");
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tA", "tB"]);
+  assert.deepEqual((await get("lessons/lB")).teacherIds, ["tA", "tB"]);
+  assert.equal((await call("tA", "GET", "/students/sB")).status, 200);
+  assert.equal((await call("tA", "PATCH", "/lessons/lB", { note: "covering" })).status, 200);
+});
+
+test("cover start: bad dates are refused; a start in the past or today means now", async () => {
+  const day = 86400000;
+  const iso = (ms) => new Date(Date.now() + ms).toISOString();
+  const bad = [
+    { uid: "tA", from: iso(5 * day), until: iso(4 * day) }, // starts after it ends
+    { uid: "tA", from: iso(91 * day), until: iso(95 * day) }, // starts too far ahead
+    { uid: "tA", from: iso(10 * day), until: iso(101 * day) } // lasts too long
+  ];
+  for (const entry of bad) {
+    const r = await call("owner", "POST", "/students/sB/cover", { cover: [entry] });
+    assert.equal(r.status, 400, JSON.stringify(entry));
+  }
+  assert.deepEqual((await get("students/sB")).cover, []);
+  // 90 days from a later start is fine even past 90 days from today.
+  assert.equal((await call("owner", "POST", "/students/sB/cover", { cover: [{ uid: "tA", from: iso(10 * day), until: iso(99 * day) }] })).status, 200);
+  // A start already past is stored without `from` and gives access at once.
+  const now = await call("owner", "POST", "/students/sB/cover", { cover: [{ uid: "tA", from: iso(-day), until: iso(day) }] });
+  assert.equal(now.status, 200);
+  assert.equal(now.body.cover[0].from, undefined);
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tA", "tB"]);
+});
+
+test("cover all and group cover with a later start: stored with the start, access only once it comes", async () => {
+  await makeUser("tC", "teacher", "org1");
+  const day = 86400000;
+  const from = new Date(Date.now() + 2 * day).toISOString();
+  const until = new Date(Date.now() + 9 * day).toISOString();
+  const r = await call("owner", "POST", "/tutors/tB/cover", { by: "tC", from: from, until: until });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const sB = await get("students/sB");
+  assert.equal(sB.cover[0].for, "tB");
+  assert.equal(sB.cover[0].from.toDate().toISOString(), from);
+  assert.deepEqual(sB.teacherIds, ["tB"]);
+  assert.equal((await get("groups/g")).cover[0].from.toDate().toISOString(), from);
+  assert.deepEqual((await get("students/sA")).teacherIds, ["tA", "tB"]);
+  // Repeating the same request changes nothing.
+  const again = await call("owner", "POST", "/tutors/tB/cover", { by: "tC", from: from, until: until });
+  assert.deepEqual(again.body.changed, []);
+  assert.deepEqual(again.body.groups, []);
+
+  // The start comes: the scheduler lets tC in on the student and the group's members.
+  await db.doc("students/sB").update({ cover: [{ uid: "tC", until: at(200), from: at(-0.2), for: "tB" }] });
+  await db.doc("groups/g").update({ cover: [{ uid: "tC", until: at(200), from: at(-0.2), for: "tB" }] });
+  await call("owner", "POST", "/scheduler/run");
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tB", "tC"]);
+  assert.deepEqual((await get("students/sA")).teacherIds, ["tA", "tB", "tC"]);
+  assert.deepEqual((await get("lessons/lA_group")).teacherIds, ["tA", "tB", "tC"]);
+
+  // Ending the cover all removes the entries.
+  const end = await call("owner", "POST", "/tutors/tB/cover", { by: "tC", end: true });
+  assert.equal(end.status, 200);
+  assert.deepEqual((await get("students/sB")).cover, []);
+  assert.deepEqual((await get("groups/g")).cover, []);
+});
+
 test("cover: owner only, and bad entries are refused without changing anything", async () => {
   const soon = new Date(Date.now() + 86400000).toISOString();
   assert.equal((await call("tB", "POST", "/students/sB/cover", { cover: [{ uid: "tA", until: soon }] })).status, 403);

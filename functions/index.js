@@ -6,7 +6,7 @@ const { getFirestore, Timestamp, FieldValue } = require("firebase-admin/firestor
 const { getAuth } = require("firebase-admin/auth");
 const express = require("express");
 const webpush = require("web-push");
-const { accessFields, orgField, newStudentFields, computeTeacherIds, activeCover, sameList } = require("./lib/access");
+const { accessFields, orgField, newStudentFields, computeTeacherIds, activeCover, liveCover, sameList } = require("./lib/access");
 
 // The functions run in the same region as the Firestore database (me-central1, Doha).
 // Every request makes several database calls one after another, and each call that
@@ -643,7 +643,7 @@ function serializeGroup(snap) {
     if (o[k] !== undefined) o[k] = iso(o[k]);
   });
   if (Array.isArray(o.cover)) {
-    o.cover = o.cover.filter((c) => c && c.uid).map((c) => Object.assign({ uid: c.uid, until: iso(c.until) }, c.for ? { for: c.for } : {}));
+    o.cover = o.cover.filter((c) => c && c.uid).map(coverOut);
   }
   return o;
 }
@@ -1040,18 +1040,22 @@ async function runHourly(timeZone) {
     if (s.archived) await cancelForArchive(s.id);
   }
 
-  // Cover that has ended is taken off, and who may see the student is worked out again
-  // (PLAN section 11). Done first, so the lessons made below carry the right list.
+  // Cover that has ended is taken off, cover whose start date has come is let in, and who may
+  // see the student is worked out again (PLAN section 11). Done first, so the lessons made below
+  // carry the right list.
   for (const s of students) {
     const cover = Array.isArray(s.cover) ? s.cover : [];
     if (!cover.length) continue;
-    const active = cover.filter((c) => activeCover({ cover: [c] }).length > 0);
-    if (active.length === cover.length) continue;
-    // Restamp first (computeTeacherIds already leaves ended entries out), then remove the entries.
-    // If the restamp fails, the ended entries stay and the next run tries again.
+    const live = liveCover(s);
+    const starting = coverStarting(live, [s]);
+    if (live.length === cover.length && !starting) continue;
+    // Restamp first (computeTeacherIds already leaves ended and future entries out), then remove
+    // the ended entries. If the restamp fails, they stay and the next run tries again.
     s.teacherIds = await restampStudent(s.id);
-    await db.collection("students").doc(s.id).update({ cover: active });
-    s.cover = active;
+    if (live.length !== cover.length) {
+      await db.collection("students").doc(s.id).update({ cover: live });
+      s.cover = live;
+    }
   }
 
   // Groups first, so a group time wins over an individual weekly time at the same moment.
@@ -1061,15 +1065,19 @@ async function runHourly(timeZone) {
     const g = Object.assign({ id: doc.id }, doc.data());
     const cover = Array.isArray(g.cover) ? g.cover : [];
     if (cover.length) {
-      const active = cover.filter((c) => activeCover({ cover: [c] }).length > 0);
-      if (active.length !== cover.length) {
+      const live = liveCover(g);
+      const members = Array.from(new Set(Array.isArray(g.members) ? g.members : []));
+      const starting = coverStarting(live, members.map((id) => map[id]).filter(Boolean));
+      if (live.length !== cover.length || starting) {
         // Members first, then the group, for the same reason as above.
-        for (const id of new Set(Array.isArray(g.members) ? g.members : [])) {
+        for (const id of members) {
           const ids = await restampStudent(id);
           if (ids && map[id]) map[id].teacherIds = ids;
         }
-        await doc.ref.update({ cover: active });
-        g.cover = active;
+        if (live.length !== cover.length) {
+          await doc.ref.update({ cover: live });
+          g.cover = live;
+        }
       }
     }
     await generateForGroup(g, map, timeZone);
@@ -2089,24 +2097,60 @@ const COVER_MAX_DAYS = 90;
 const COVER_MAX_ENTRIES = 5;
 
 // Why one cover entry cannot be used, or "" when it can. Shared by single and bulk cover.
-function coverEntryError(student, uid, until, now) {
+// `from` is optional: a cover that starts later. It can be up to COVER_MAX_DAYS ahead, and the
+// cover itself lasts at most COVER_MAX_DAYS from when it starts.
+function coverEntryError(student, uid, until, now, from) {
   if (!uid) return "Choose who covers.";
   if (!until || until.getTime() <= now) return "The cover must end in the future.";
-  if (until.getTime() > now + COVER_MAX_DAYS * 86400000) {
+  const start = from && from.getTime() > now ? from.getTime() : now;
+  if (from && from.getTime() >= until.getTime()) return "The cover must start before it ends.";
+  if (start > now + COVER_MAX_DAYS * 86400000) return "Cover can start at most " + COVER_MAX_DAYS + " days ahead.";
+  if (until.getTime() > start + COVER_MAX_DAYS * 86400000) {
     return "Cover can last " + COVER_MAX_DAYS + " days at most. For longer, make them a regular teacher instead.";
   }
   if (listHas(student.teachers, uid)) return "That person already teaches " + student.name + ".";
   return "";
 }
 
+// The start date sent with a cover entry: a Date in the future, or null for "starts now".
+// A date that is missing, bad or already past means now.
+function coverFrom(value, now) {
+  const d = value ? toDate(value) : null;
+  return d && d.getTime() > now ? d : null;
+}
+
 // A cover entry to store. Cover made by "Cover all" carries `for` (the absent teacher), so ending
 // it later finds the entry even if that teacher has since left the student or group; an entry
-// that stays in an edited list keeps it.
-function coverEntry(uid, until, previous) {
+// that stays in an edited list keeps it. `from` is kept only while it is still ahead.
+function coverEntry(uid, until, previous, from) {
   const old = (Array.isArray(previous) ? previous : []).find((c) => c && c.uid === uid);
   const entry = { uid: uid, until: TS.fromDate(until) };
+  if (from) entry.from = TS.fromDate(from);
   if (old && old.for) entry.for = old.for;
   return entry;
+}
+
+// A cover entry as the API sends it.
+function coverOut(c) {
+  const out = { uid: c.uid, until: iso(c.until) };
+  if (c.from) out.from = iso(c.from);
+  if (c.for) out.for = c.for;
+  return out;
+}
+
+// True when an entry's start date has come but some of these students do not list the cover
+// teacher yet, so the scheduler must restamp them.
+function coverStarting(live, students) {
+  const now = Date.now();
+  return live.some((c) => {
+    const from = toDate(c.from);
+    return from && from.getTime() <= now && students.some((st) => !listHas(st.teacherIds, c.uid));
+  });
+}
+
+// "Until 5 Jan" or "From 2 Jan until 5 Jan", for cover notices.
+function coverWhen(from, until, timeZone) {
+  return (from ? "From " + whenText(from, timeZone) + " until " : "Until ") + whenText(until, timeZone);
 }
 
 app.post("/students/:id/cover", wrap(async (req, res) => {
@@ -2124,16 +2168,18 @@ app.post("/students/:id/cover", wrap(async (req, res) => {
   for (const entry of raw) {
     const uid = cleanText(entry && entry.uid, 128);
     const until = toDate(entry && entry.until);
+    const from = coverFrom(entry && entry.from, now);
     if (uid && listHas(student.teachers, uid) && kept.indexOf(uid) !== -1) continue; // now a permanent teacher
-    const problem = coverEntryError(student, uid, until, now);
+    const problem = coverEntryError(student, uid, until, now, from);
     if (problem) return res.status(400).json({ error: problem });
-    if (!byUid[uid] || byUid[uid].getTime() < until.getTime()) byUid[uid] = until;
+    if (!byUid[uid] || byUid[uid].until.getTime() < until.getTime()) byUid[uid] = { until: until, from: from };
   }
   const valid = await validStaffIds(Object.keys(byUid), student.orgId || me.orgId);
   if (valid.length !== Object.keys(byUid).length) return res.status(400).json({ error: "Cover must be a staff account of this school." });
 
-  const before = activeCover(student);
-  const cover = valid.map((uid) => coverEntry(uid, byUid[uid], student.cover));
+  // Someone already on the list (started or not) was told before and is not told again.
+  const before = liveCover(student).map((c) => c.uid);
+  const cover = valid.map((uid) => coverEntry(uid, byUid[uid].until, student.cover, byUid[uid].from));
   await db.collection("students").doc(student.id).update({ cover: cover, updatedAt: TS.now() });
   await restampStudent(student.id);
 
@@ -2144,10 +2190,12 @@ app.post("/students/:id/cover", wrap(async (req, res) => {
     await notifyUser(c.uid, {
       type: "schedule",
       title: "You are covering " + student.name,
-      body: "Until " + whenText(c.until.toDate(), timeZone) + ". They are in your students list now."
+      body: c.from
+        ? coverWhen(c.from.toDate(), c.until.toDate(), timeZone) + ". They appear in your students list when the cover starts."
+        : coverWhen(null, c.until.toDate(), timeZone) + ". They are in your students list now."
     });
   }
-  res.json({ cover: cover.map((c) => ({ uid: c.uid, until: iso(c.until) })) });
+  res.json({ cover: cover.map(coverOut) });
 }));
 
 // Cover for a group: the substitute counts as one of the group's teachers until the entry ends,
@@ -2168,16 +2216,17 @@ app.post("/groups/:id/cover", wrap(async (req, res) => {
   for (const entry of raw) {
     const uid = cleanText(entry && entry.uid, 128);
     const until = toDate(entry && entry.until);
+    const from = coverFrom(entry && entry.from, now);
     if (uid && listHas(label.teachers, uid) && kept.indexOf(uid) !== -1) continue; // now a permanent teacher
-    const problem = coverEntryError(label, uid, until, now);
+    const problem = coverEntryError(label, uid, until, now, from);
     if (problem) return res.status(400).json({ error: problem });
-    if (!byUid[uid] || byUid[uid].getTime() < until.getTime()) byUid[uid] = until;
+    if (!byUid[uid] || byUid[uid].until.getTime() < until.getTime()) byUid[uid] = { until: until, from: from };
   }
   const valid = await validStaffIds(Object.keys(byUid), group.orgId || me.orgId);
   if (valid.length !== Object.keys(byUid).length) return res.status(400).json({ error: "Cover must be a staff account of this school." });
 
-  const before = activeCover(group);
-  const cover = valid.map((uid) => coverEntry(uid, byUid[uid], group.cover));
+  const before = liveCover(group).map((c) => c.uid);
+  const cover = valid.map((uid) => coverEntry(uid, byUid[uid].until, group.cover, byUid[uid].from));
   await db.collection("groups").doc(group.id).update({ cover: cover, updatedAt: TS.now() });
   await restampMany(Array.isArray(group.members) ? group.members : []);
 
@@ -2187,11 +2236,17 @@ app.post("/groups/:id/cover", wrap(async (req, res) => {
     await notifyUser(c.uid, {
       type: "schedule",
       title: "You are covering " + (group.name || "a group"),
-      body: "Until " + whenText(c.until.toDate(), timeZone) + ". The group's lessons are yours to run until then."
+      body: coverWhen(c.from ? c.from.toDate() : null, c.until.toDate(), timeZone) + ". The group's lessons are yours to run then."
     });
   }
-  res.json({ cover: cover.map((c) => ({ uid: c.uid, until: iso(c.until) })) });
+  res.json({ cover: cover.map(coverOut) });
 }));
+
+// True when an existing entry already covers from `from` (now when null) until `until`.
+function coversSpan(entry, from, until) {
+  const start = toDate(entry.from);
+  return toDate(entry.until).getTime() >= until.getTime() && (!start || (from && start.getTime() <= from.getTime()));
+}
 
 // Cover for all of one teacher's own students at once (a teacher away for a while), or end it.
 // Body: { by, until } or { by, end: true }. Covers the students whose own teachers include :uid
@@ -2206,8 +2261,9 @@ app.post("/tutors/:uid/cover", wrap(async (req, res) => {
   if (by === absent) return res.status(400).json({ error: "Choose someone else to cover." });
   const until = end ? null : toDate(req.body.until);
   const now = Date.now();
+  const from = end ? null : coverFrom(req.body.from, now);
   if (!end) {
-    const problem = coverEntryError({ teachers: [], name: "" }, by, until, now);
+    const problem = coverEntryError({ teachers: [], name: "" }, by, until, now, from);
     if (problem) return res.status(400).json({ error: problem });
   }
   if (!(await validStaffIds([by], me.orgId)).length) return res.status(400).json({ error: "Cover must be a staff account of this school." });
@@ -2232,10 +2288,10 @@ app.post("/tutors/:uid/cover", wrap(async (req, res) => {
     } else {
       if (listHas(st.teachers, by)) { skipped.push({ id: st.id, name: st.name, reason: "already their teacher" }); continue; }
       const mine = current.find((c) => c.uid === by);
-      if (mine && toDate(mine.until).getTime() >= until.getTime()) continue; // already covered at least that long
+      if (mine && coversSpan(mine, from, until)) continue; // already covered at least that long
       next = current.filter((c) => c.uid !== by);
       if (next.length >= COVER_MAX_ENTRIES) { skipped.push({ id: st.id, name: st.name, reason: "already has " + COVER_MAX_ENTRIES + " cover teachers" }); continue; }
-      next.push({ uid: by, until: TS.fromDate(until), for: absent });
+      next.push(Object.assign(coverEntry(by, until, null, from), { for: absent }));
     }
     await db.collection("students").doc(st.id).update({ cover: next, updatedAt: TS.now() });
     await restampStudent(st.id);
@@ -2255,10 +2311,10 @@ app.post("/tutors/:uid/cover", wrap(async (req, res) => {
     } else {
       if (listHas(g.teachers, by)) { skipped.push({ id: g.id, name: g.name, group: true, reason: "already teaches the group" }); continue; }
       const mine = current.find((c) => c.uid === by);
-      if (mine && toDate(mine.until).getTime() >= until.getTime()) continue;
+      if (mine && coversSpan(mine, from, until)) continue;
       next = current.filter((c) => c.uid !== by);
       if (next.length >= COVER_MAX_ENTRIES) { skipped.push({ id: g.id, name: g.name, group: true, reason: "already has " + COVER_MAX_ENTRIES + " cover teachers" }); continue; }
-      next.push({ uid: by, until: TS.fromDate(until), for: absent });
+      next.push(Object.assign(coverEntry(by, until, null, from), { for: absent }));
     }
     await db.collection("groups").doc(g.id).update({ cover: next, updatedAt: TS.now() });
     await restampMany(Array.isArray(g.members) ? g.members : []);
@@ -2274,7 +2330,7 @@ app.post("/tutors/:uid/cover", wrap(async (req, res) => {
     await notifyUser(by, end
       ? { type: "schedule", title: "Your cover has ended", body: parts.join(" and ") + " back with their teacher: " + names + "." }
       : { type: "schedule", title: "You are covering " + parts.join(" and "),
-          body: "Until " + whenText(until, timeZone) + ": " + names + "." });
+          body: coverWhen(from, until, timeZone) + ": " + names + "." });
   }
   res.json({ changed: changed, groups: changedGroups, skipped: skipped });
 }));
