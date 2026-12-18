@@ -2234,9 +2234,15 @@ export async function renderTutor(root, user, boot) {
       history = [];
     }
     let accountEmail = "";
+    let phone = owner ? s.phone || "" : "";
+    let phoneShared = owner;
     try {
       const info = await api("GET", "/api/students/" + s.id);
       accountEmail = (info.account && info.account.email) || "";
+      if (!owner && info.phoneShared) {
+        phoneShared = true;
+        phone = (info.student && info.student.phone) || "";
+      }
     } catch (e) {
       accountEmail = "";
     }
@@ -2273,7 +2279,7 @@ export async function renderTutor(root, user, boot) {
       '<div class="section-title">Contact</div>' +
       '<div class="kv">' +
         metric(accountEmail || "—", "account email") +
-        metric(s.phone || "—", "phone") +
+        metric(phoneShared ? phone || "—" : "Not shared", "phone") +
         metric(s.inviteEmail || "—", "invite email") +
       "</div>" +
       '<div class="section-title">Student account</div>' + accountHtml +
@@ -2874,9 +2880,11 @@ export async function renderTutor(root, user, boot) {
       '<div class="panel" style="margin-bottom:12px">' +
         tutors.map((t) => '<div class="row"><div class="row-main"><div class="row-title">' + esc(t.name) + (t.self ? " (you)" : "") + "</div>" +
           '<div class="row-sub">' + esc(t.email) + (t.role === "teacher" ? " · teacher" : " · owner") +
-            (t.self ? "" : " · " + esc(rateText(t))) + "</div></div>" +
+            (t.self ? "" : " · " + esc(rateText(t))) + (t.role === "teacher" && t.seePhones ? " · sees phone numbers" : "") + "</div></div>" +
           (t.self ? "" : '<div class="row-actions"><button type="button" class="btn small" data-cover-teacher="' + esc(t.uid) + '">Cover…</button>' +
             '<button type="button" class="btn small ghost" data-pay-staff="' + esc(t.uid) + '">Pay rates</button>' +
+            (t.role === "teacher" ? '<button type="button" class="btn small ghost" data-phones-staff="' + esc(t.uid) + '" aria-pressed="' + !!t.seePhones + '">' +
+              (t.seePhones ? "Phones: shown" : "Phones: hidden") + "</button>" : "") +
             '<button type="button" class="btn small ghost" data-reset-staff="' + esc(t.uid) + '">Reset password</button>' +
             '<button type="button" class="btn small danger" data-remove-tutor="' + esc(t.uid) + '">Remove</button></div>') + "</div>").join("") +
       "</div>" +
@@ -2904,6 +2912,26 @@ export async function renderTutor(root, user, boot) {
       const remove = e.target.closest("[data-remove-tutor]");
       const coverBtn = e.target.closest("[data-cover-teacher]");
       const resetBtn = e.target.closest("[data-reset-staff]");
+      const phonesBtn = e.target.closest("[data-phones-staff]");
+      if (phonesBtn) {
+        const t = tutors.find((x) => x.uid === phonesBtn.getAttribute("data-phones-staff"));
+        if (!t) return;
+        const allow = !t.seePhones;
+        if (!confirmAction(allow
+          ? "Let " + (t.name || t.email) + " see the phone numbers of the students they teach (and those they cover, while the cover runs)? Your notes stay private."
+          : "Hide phone numbers from " + (t.name || t.email) + " again?")) return;
+        phonesBtn.disabled = true;
+        try {
+          await api("POST", "/api/tutors/" + t.uid + "/see-phones", { allow: allow });
+          toast(allow ? "Phone numbers shown to " + (t.name || t.email) : "Phone numbers hidden");
+          modal.close();
+          openSettings();
+        } catch (err) {
+          toast(err.message, "error");
+          phonesBtn.disabled = false;
+        }
+        return;
+      }
       const payBtn = e.target.closest("[data-pay-staff]");
       if (payBtn) {
         const t = tutors.find((x) => x.uid === payBtn.getAttribute("data-pay-staff"));

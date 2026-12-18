@@ -1237,3 +1237,36 @@ test("unmarked lessons: teachers reminded once the next morning (cover first, re
   await call("owner", "POST", "/scheduler/run");
   assert.equal((await sent("tB")).length, 0);
 });
+
+/* ---------- phone numbers for teachers ---------- */
+
+test("phones: hidden from teachers unless the owner turns it on per teacher; own students and running cover only; notes stay private", async () => {
+  await db.doc("studentPrivate/sA").set({ phone: "+971 50 111", note: "owner only" });
+  await db.doc("studentPrivate/sB").set({ phone: "+971 50 222", note: "owner only" });
+  const phoneOf = async (uid, id) => { const r = await call(uid, "GET", "/students/" + id); return [r.body.phoneShared, r.body.student.phone, r.body.student.note]; };
+
+  assert.deepEqual(await phoneOf("tA", "sA"), [false, "", ""]);
+  // Only the owner switches it, only for teachers of this school.
+  assert.equal((await call("tA", "POST", "/tutors/tA/see-phones", { allow: true })).status, 403);
+  assert.equal((await call("owner", "POST", "/tutors/tX/see-phones", { allow: true })).status, 404);
+  assert.equal((await call("owner", "POST", "/tutors/owner/see-phones", { allow: true })).status, 400);
+  assert.equal((await call("owner", "POST", "/tutors/tA/see-phones", { allow: true })).status, 200);
+  assert.equal((await call("owner", "GET", "/tutors")).body.tutors.find((t) => t.uid === "tA").seePhones, true);
+
+  assert.deepEqual(await phoneOf("tA", "sA"), [true, "+971 50 111", ""]);
+  // tB teaches sA only through the group: no phone, and tB was not switched on anyway.
+  assert.deepEqual(await phoneOf("tB", "sA"), [false, "", ""]);
+  await call("owner", "POST", "/tutors/tB/see-phones", { allow: true });
+  assert.deepEqual(await phoneOf("tB", "sA"), [false, "", ""]);
+  assert.deepEqual(await phoneOf("tB", "sB"), [true, "+971 50 222", ""]);
+  // Cover: only while it runs.
+  await db.doc("students/sB").update({ cover: [{ uid: "tA", until: at(48), from: at(24) }] });
+  await call("owner", "POST", "/scheduler/run");
+  assert.equal((await call("tA", "GET", "/students/sB")).status, 404); // not started: no access at all
+  await db.doc("students/sB").update({ cover: [{ uid: "tA", until: at(48) }], teacherIds: ["tA", "tB"] });
+  await call("owner", "POST", "/scheduler/run");
+  assert.deepEqual(await phoneOf("tA", "sB"), [true, "+971 50 222", ""]);
+  // Switched off again.
+  await call("owner", "POST", "/tutors/tA/see-phones", { allow: false });
+  assert.deepEqual(await phoneOf("tA", "sA"), [false, "", ""]);
+});

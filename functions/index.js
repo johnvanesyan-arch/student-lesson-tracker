@@ -3970,7 +3970,18 @@ app.get("/students/:id", wrap(async (req, res) => {
     const snap = await db.collection("users").doc(student.user).get();
     if (snap.exists) account = { email: snap.data().email || "", name: snap.data().name || "" };
   }
-  res.json({ student: await studentResponse(student.id, me), account: account });
+  const out = await studentResponse(student.id, me);
+  // A teacher the owner lets see phone numbers gets this student's, if they teach them
+  // one-to-one or cover them right now. The owner's notes stay private.
+  let phoneShared = isOwner(me);
+  if (!isOwner(me) && teachesStudent(me, student)) {
+    const meSnap = await db.collection("users").doc(me.uid).get();
+    if (meSnap.exists && meSnap.data().seePhones === true) {
+      phoneShared = true;
+      out.phone = (await withPrivate(student)).phone || "";
+    }
+  }
+  res.json({ student: out, account: account, phoneShared: phoneShared });
 }));
 
 app.get("/payments", wrap(async (req, res) => {
@@ -4054,6 +4065,7 @@ app.get("/tutors", wrap(async (req, res) => {
       createdAt: iso(d.data().createdAt),
       payRate: typeof d.data().payRate === "number" ? d.data().payRate : null,
       groupPayRate: typeof d.data().groupPayRate === "number" ? d.data().groupPayRate : null,
+      seePhones: d.data().seePhones === true,
       self: d.id === me.uid
     }));
   list.sort((a, b) => (a.self === b.self ? a.name.localeCompare(b.name) : a.self ? -1 : 1));
@@ -4113,6 +4125,19 @@ function rateValue(value) {
 // The owner sets a staff member's hourly rates: one for individual lessons, one for group
 // lessons. Each change is kept with its date, so earlier lessons keep the rate they had;
 // lessons from before the first rate use that first rate.
+// Whether a teacher sees the phone numbers of the students they teach (off unless the owner
+// turns it on, per teacher).
+app.post("/tutors/:uid/see-phones", wrap(async (req, res) => {
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const uid = cleanText(req.params.uid, 128);
+  if (!(await validStaffIds([uid], me.orgId)).length) return res.status(404).json({ error: "Not found." });
+  const ref = db.collection("users").doc(uid);
+  if ((await ref.get()).data().role !== "teacher") return res.status(400).json({ error: "Owners always see phone numbers." });
+  await ref.update({ seePhones: req.body.allow === true, updatedAt: TS.now() });
+  res.json({ ok: true, seePhones: req.body.allow === true });
+}));
+
 app.post("/tutors/:uid/pay", wrap(async (req, res) => {
   const me = await requireTutor(req, res);
   if (!me) return;

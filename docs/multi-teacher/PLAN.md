@@ -834,3 +834,11 @@ group's own teachers, else the owners. Owners: one summary a day of lessons unma
 to 60 days back), per responsible teacher with the oldest date. Paused and archived students are
 skipped. Note for the first deploy: older unmarked lessons are not sent to teachers, but appear in
 the owner summary.
+
+**Phone numbers for teachers (18 Dec 2026).** Decided: per teacher; own teachers and running cover only.
+`users/{uid}.seePhones` (default off), set by the owner in Settings → Staff ("Phones: hidden/shown",
+`POST /tutors/:uid/see-phones`, teachers of this school only; owners always see phones). `studentPrivate`
+stays owner-only in the rules; a teacher who is switched on gets the phone, and only the phone, from
+`GET /students/:id` (`phoneShared: true`) when they teach the student one-to-one or cover them right now
+(`teachesStudent`). Group-only teachers never get it. The owner's notes are never sent to teachers. The
+details screen shows "Not shared" when it is off.
