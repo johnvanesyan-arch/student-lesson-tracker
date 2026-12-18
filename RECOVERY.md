@@ -19,10 +19,10 @@ Before the first deploy from this copy, compare a dry run with the live site.
 Added after a deploy on 17 Dec 2026 replaced newer live code with an older branch. The live site was restored about 6 minutes later. Follow these steps in order.
 
 1. **Start from the live code.** The branch you deploy from must contain what is live. Check that `git merge-base --is-ancestor <live-branch-or-main> HEAD` succeeds. Do not deploy from a branch that was cut from an old copy.
-2. **Compare with the live release before deploying.** Hash each file in `public/` as SHA-256 of its level-9 gzip, and compare with the files of the current live release (Hosting API: list releases, then the files of the newest version). Only the files you meant to change may differ. Firebase adds `/__/firebase/init.js` and `/__/firebase/init.json` itself, so ignore those two.
-3. **Compare the hosting config.** Headers and rewrites in `firebase.json` must match the live version config, except for changes you made on purpose. The `/api/**` rewrite must name the function's real region (`me-central1`), and `firebase.json` needs `"site": "student-lesson-tracker-e42f5"`.
+2. **Compare with the live release before deploying.** Run `GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token) node scripts/compare-hosting.js`. It is read-only. It hashes each file in `public/` (SHA-256 of the level-9 gzip) and compares it with the files of the newest live release. Only the files you meant to change may be listed as different. The script ignores `/__/firebase/init.js` and `/__/firebase/init.json`, which Firebase adds itself. Exit code 0 means no differences, 1 means some files differ, 2 means the check itself failed (treat that as "not checked", never as "fine").
+3. **Compare the hosting config.** The script prints the live config at the end. Headers and rewrites in `firebase.json` must match the live version config, except for changes you made on purpose. The `/api/**` rewrite must name the function's real region (`me-central1`), and `firebase.json` needs `"site": "student-lesson-tracker-e42f5"`.
 4. **Deploy only what changed.** Hosting only for changes in `public/`. Use `functions` or `firestore` only when `functions/`, `firestore.rules` or `firestore.indexes.json` changed. Run `npm ci` in `functions/` first, because the deploy needs the installed packages.
-5. **Check the release afterwards.** Repeat step 2 against the new live release. Only the two reserved files may differ.
+5. **Check the release afterwards.** Run the script again. It must exit with 0.
 6. **Open the site as the owner and as a teacher.** Hard-refresh first. Check that lists load and that a teacher sees no owner-only buttons. If something is wrong, roll back at once.
 
 ## Rolling back hosting
