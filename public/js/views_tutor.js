@@ -28,7 +28,7 @@ function readStudentView() {
 // and dialog, and their clicks are ignored. The server refuses them in any case.
 const OWNER_ACTS = ["add-student", "edit-student", "package", "adjust", "archive-student", "restore-student",
   "delete-lesson", "skip-date", "restore-date", "toggle-paid", "pay-all", "record-payment", "edit-payment", "export",
-  "add-group", "group-edit", "group-package", "group-delete", "archive-group", "restore-group", "settings"];
+  "add-group", "group-edit", "group-package", "group-delete", "archive-group", "restore-group", "settings", "pay-assign"];
 const OWNER_ONLY = OWNER_ACTS.map((a) => '[data-act="' + a + '"]')
   .concat(["[data-owner-only]", "[data-delete]", "[data-reset-password]", "[data-invite]", "[data-pay-box]",
     "[data-add-member]", "[data-remove-member]", "[data-delete-group]", "[data-save-call]"]).join(",");
@@ -174,7 +174,7 @@ export async function renderTutor(root, user, boot) {
     tab: "students", students: [], lessons: [], doneLessons: [], scheduledLessons: [], notifications: [], search: "",
     calMonth: monthStart(new Date()), calDay: "", calView: "calendar", calLessons: [],
     weekStart: mondayOf(new Date()), weekLessons: [],
-    reportMonth: monthStart(new Date()), reportLessons: [],
+    reportMonth: monthStart(new Date()), reportLessons: [], pay: null,
     payments: [], moneyLoaded: false, staff: [], staffLoaded: false, currency: "AED", timezone: "", packageStarts: {}, referrals: [], unmarked: [], unmarkedLoaded: false, cacheUsed: false, archivedView: { students: false, groups: false },
     groups: [], groupsLoaded: false, scope: loadScope(),
     attn: "", studentFilter: "all", studentView: readStudentView()
@@ -1416,12 +1416,109 @@ export async function renderTutor(root, user, boot) {
 
   async function loadReport() {
     const range = monthRange(state.reportMonth);
-    try {
-      state.reportLessons = await fetchLessonsRange(range.from, range.to);
-    } catch (e) {
-      state.reportLessons = [];
-    }
+    const m = state.reportMonth;
+    const ym = m.getFullYear() + "-" + String(m.getMonth() + 1).padStart(2, "0");
+    const [lessons, pay] = await Promise.all([
+      fetchLessonsRange(range.from, range.to).catch(() => []),
+      api("GET", "/api/pay?month=" + ym).catch(() => null)
+    ]);
+    state.reportLessons = lessons;
+    state.pay = pay && pay.month === ym ? pay : null;
     render();
+  }
+
+  /* ---------- teacher pay ---------- */
+
+  function payMoney(n) {
+    const cur = (state.pay && state.pay.currency) || state.currency;
+    const v = Number(n) || 0;
+    return cur + " " + v.toLocaleString(undefined, { minimumFractionDigits: v % 1 ? 2 : 0, maximumFractionDigits: 2 });
+  }
+
+  function hoursText(minutes) {
+    const h = Math.round(minutes / 6) / 10;
+    return h + " " + plural(h, "hour", "hours");
+  }
+
+  function rateText(t) {
+    const parts = [];
+    if (t.payRate !== null && t.payRate !== undefined) parts.push(payMoney(t.payRate) + "/h");
+    if (t.groupPayRate !== null && t.groupPayRate !== undefined) parts.push("groups " + payMoney(t.groupPayRate) + "/h");
+    return parts.length ? parts.join(" · ") : "no rate set";
+  }
+
+  function payLinesHtml(t) {
+    if (!t.lines.length) return '<p class="hint">No paid lessons this month.</p>';
+    return '<table class="log"><thead><tr><th>Date</th><th>Lesson</th><th class="num">Time</th><th class="num">Pay</th></tr></thead><tbody>' +
+      t.lines.map((l) => "<tr><td>" + esc(fmtDate(new Date(l.date))) + "</td><td>" + esc(l.name) + (l.group ? " (group)" : "") +
+        '</td><td class="num">' + l.minutes + " min</td><td class=\"num\">" + (l.amount === null ? "no rate" : esc(payMoney(l.amount))) + "</td></tr>").join("") +
+      "</tbody></table>";
+  }
+
+  // Owner: every staff member's pay for the month, and lessons nobody is set for.
+  // Teacher: their own pay.
+  function payHtml() {
+    const p = state.pay;
+    if (!p) return '<div class="empty"><p>Loading pay…</p></div>';
+    let html = "";
+    if (!owner) {
+      const t = p.teachers[0];
+      if (!t) return "";
+      html += '<div class="section-head" style="margin-top:8px"><h2>Your pay</h2></div>';
+      html += '<div class="stats">' +
+        stat(t.lessons + t.groupLessons, plural(t.lessons + t.groupLessons, "Paid lesson", "Paid lessons"), "") +
+        stat(esc(hoursText(t.minutes)), "Taught", "") +
+        stat(esc(payMoney(t.amount)), "Pay for " + esc(monthLabel(state.reportMonth)), "") + "</div>";
+      html += '<p class="hint">' + (t.payRate === null && t.groupPayRate === null
+        ? "Your rate has not been set yet. Ask the owner."
+        : "Your rate: " + esc(rateText(t)) + ".") + (t.unpriced ? " " + t.unpriced + " " + plural(t.unpriced, "lesson has", "lessons have") + " no rate yet." : "") + "</p>";
+      return html + '<div class="panel">' + payLinesHtml(t) + "</div>";
+    }
+    html += '<div class="section-head" style="margin-top:24px"><h2>Teacher pay</h2></div>';
+    const staffRows = p.teachers.filter((t) => t.role === "teacher" || t.lines.length);
+    html += staffRows.length
+      ? '<div class="panel">' + staffRows.map((t) =>
+          '<details class="payrow"><summary><div class="row"><div class="row-main"><div class="row-title">' + esc(t.name) + (t.self ? " (you)" : "") + "</div>" +
+          '<div class="row-sub">' + (t.lessons + t.groupLessons) + " " + plural(t.lessons + t.groupLessons, "lesson", "lessons") +
+            (t.groupLessons ? " (" + t.groupLessons + " group)" : "") + " · " + esc(hoursText(t.minutes)) + " · " + esc(rateText(t)) + "</div></div>" +
+          '<div class="row-actions"><b>' + (t.self && t.payRate === null && t.groupPayRate === null ? "—" : esc(payMoney(t.amount))) + "</b>" +
+            (t.unpriced && !t.self ? ' <span class="badge soon">' + t.unpriced + " without rate</span>" : "") + "</div></div></summary>" +
+          payLinesHtml(t) + "</details>").join("") + "</div>"
+      : '<div class="empty"><p>No teachers yet. Add one in Settings, then set their rates there.</p></div>';
+    if (p.unassigned.length) {
+      const options = state.staff.map((t) => '<option value="' + esc(t.uid) + '">' + esc((t.name || t.email) + (t.self ? " (you)" : "")) + "</option>").join("");
+      html += '<div class="section-head" style="margin-top:16px"><h2>Who taught these?</h2></div>' +
+        '<p class="hint">These lessons were marked done by you for a student with more than one teacher, so nobody is paid for them yet.</p>' +
+        '<div class="panel">' + p.unassigned.map((u) =>
+          '<div class="row"><div class="row-main"><div class="row-title">' + esc(u.name) + (u.group ? " (group)" : "") + "</div>" +
+          '<div class="row-sub">' + esc(fmtDate(new Date(u.date))) + " · " + u.minutes + " min</div></div>" +
+          '<div class="row-actions"><select aria-label="Who taught">' + options + "</select>" +
+          '<button type="button" class="btn small primary" data-act="pay-assign" data-ids="' + esc(u.lessonIds.join(",")) + '">Save</button></div></div>').join("") +
+        "</div>";
+    }
+    return html;
+  }
+
+  function openPayRates(t) {
+    const val = (v) => (v === null || v === undefined ? "" : v);
+    const modal = openModal({
+      title: "Pay rates for " + (t.name || t.email),
+      body: '<p class="hint" style="margin-bottom:12px">Per hour, in ' + esc(state.currency) + ". A 45-minute lesson pays three quarters of the rate. " +
+          "A group lesson is paid once at the group rate, however many students it has. A new rate applies from now; lessons already taught keep the old one.</p>" +
+        '<div class="row2">' + field("prRate", "Individual lessons, per hour", "number", val(t.payRate), 'min="0" step="0.01"') +
+        field("prGroup", "Group lessons, per hour", "number", val(t.groupPayRate), 'min="0" step="0.01"') + "</div>",
+      submitLabel: "Save rates",
+      onSubmit: async (form) => {
+        await api("POST", "/api/tutors/" + t.uid + "/pay", {
+          rate: form.querySelector("#prRate").value,
+          groupRate: form.querySelector("#prGroup").value
+        });
+        toast("Rates saved");
+        modal.close();
+        openSettings();
+        if (state.tab === "reports") loadReport();
+      }
+    });
   }
 
   function paymentsHtml(onlyStudentId) {
@@ -1535,6 +1632,8 @@ export async function renderTutor(root, user, boot) {
       (!owner ? "" : stat(state.moneyLoaded ? (anyPrice ? money(income) : "No prices yet") : "…", "Paid in " + esc(monthLabel(month)), "") +
       stat(state.moneyLoaded ? (anyPrice ? money(unpaidTotal) : (unpaid.length ? "No prices yet" : "All paid")) : "…", plural(unpaid.length, "Package not paid", "Packages not paid"), unpaid.length ? "warn" : "")) +
       "</div>";
+
+    html += payHtml();
 
     html += '<div class="section-head" style="margin-top:8px"><h2>Lessons in ' + esc(monthLabel(month)) + "</h2></div>";
     html += rows.length
@@ -2541,8 +2640,10 @@ export async function renderTutor(root, user, boot) {
       '<p class="hint" style="margin-bottom:10px">Each teacher sees only their own students. Choose a student\'s teachers in the student form, and a group\'s teacher in the group form.</p>' +
       '<div class="panel" style="margin-bottom:12px">' +
         tutors.map((t) => '<div class="row"><div class="row-main"><div class="row-title">' + esc(t.name) + (t.self ? " (you)" : "") + "</div>" +
-          '<div class="row-sub">' + esc(t.email) + (t.role === "teacher" ? " · teacher" : " · owner") + "</div></div>" +
+          '<div class="row-sub">' + esc(t.email) + (t.role === "teacher" ? " · teacher" : " · owner") +
+            (t.self ? "" : " · " + esc(rateText(t))) + "</div></div>" +
           (t.self ? "" : '<div class="row-actions"><button type="button" class="btn small" data-cover-teacher="' + esc(t.uid) + '">Cover…</button>' +
+            '<button type="button" class="btn small ghost" data-pay-staff="' + esc(t.uid) + '">Pay rates</button>' +
             '<button type="button" class="btn small ghost" data-reset-staff="' + esc(t.uid) + '">Reset password</button>' +
             '<button type="button" class="btn small danger" data-remove-tutor="' + esc(t.uid) + '">Remove</button></div>') + "</div>").join("") +
       "</div>" +
@@ -2557,6 +2658,14 @@ export async function renderTutor(root, user, boot) {
       const remove = e.target.closest("[data-remove-tutor]");
       const coverBtn = e.target.closest("[data-cover-teacher]");
       const resetBtn = e.target.closest("[data-reset-staff]");
+      const payBtn = e.target.closest("[data-pay-staff]");
+      if (payBtn) {
+        const t = tutors.find((x) => x.uid === payBtn.getAttribute("data-pay-staff"));
+        if (!t) return;
+        modal.close();
+        openPayRates(t);
+        return;
+      }
       if (resetBtn) {
         const t = tutors.find((x) => x.uid === resetBtn.getAttribute("data-reset-staff"));
         if (!t) return;
@@ -3327,6 +3436,17 @@ export async function renderTutor(root, user, boot) {
       }
       render();
       loadWeek();
+    } else if (act === "pay-assign") {
+      const sel = btn.closest(".row").querySelector("select");
+      btn.disabled = true;
+      try {
+        await api("POST", "/api/pay/taught-by", { lessonIds: btn.getAttribute("data-ids").split(","), taughtBy: sel.value });
+        toast("Saved");
+        loadReport();
+      } catch (err) {
+        toast(err.message, "error");
+        btn.disabled = false;
+      }
     } else if (act === "report-prev" || act === "report-next" || act === "report-today") {
       if (act === "report-today") state.reportMonth = monthStart(new Date());
       else {

@@ -741,3 +741,27 @@ Possibly custom claims (section 3).
 | `firestore.indexes.proposed.json` | live indexes + 6 teacher indexes; not tested (emulator ignores indexes) |
 | `tests/rules.test.mjs` | 16 emulator checks; `RULES_FILE=…` runs them against another rules file |
 | `tests/README.md`, `tests/package.json`, `tests/firebase.json` | how to run them |
+
+---
+
+## 13. Teacher pay (18 Dec 2026)
+
+Decided with the owner: hourly rates set by the owner; a teacher is paid for lessons marked done
+(and, once it exists, a student no-show); the teacher paid is whoever marks the lesson done; a group
+lesson is paid once per session at a separate group rate.
+
+- **Rates.** `users/{uid}.payRate` and `groupPayRate` (per hour, school currency, empty = not set),
+  plus `payRates: [{ from, rate, groupRate }]`. A change applies from its date; lessons before the first
+  rate use the first rate. Set in Settings → Staff accounts → Pay rates (`POST /tutors/:uid/pay`, owner
+  only). Only the owner and the person can read a `users` record, so teachers never see each other's rates.
+- **Who taught.** Marking a lesson done stores `lessons.taughtBy`. A teacher marking: that teacher. The
+  owner marking: a running cover teacher, else the only teacher, else the owner if nobody is assigned,
+  else `""` (undecided). The owner may name someone (`taughtBy` on lesson-done, group-lessons/done and
+  `PATCH /lessons`). Undo removes it. Lessons marked before this change have no `taughtBy`; the report
+  uses the student's or group's only teacher, or the owner if none, else lists them as undecided.
+- **Report.** `GET /pay?month=YYYY-MM` (school time zone): per staff member, lessons, group sessions,
+  hours, amount and each line. A group session (one record per member) counts once. Owner gets all
+  staff and the undecided lessons, which they settle with `POST /pay/taught-by`; a teacher gets only
+  their own. Shown in Money (owner, "Teacher pay") and Report (teacher, "Your pay").
+- **Not included:** recording that pay was handed over, and exporting pay. A lesson with no rate at the
+  time counts in hours but not in the amount ("without rate").
