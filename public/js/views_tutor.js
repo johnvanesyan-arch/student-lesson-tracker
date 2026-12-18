@@ -1,5 +1,5 @@
 import { api, logout } from "./api.js";
-import { watchStudents, watchLessons, watchNotifications, historyForStudent, fetchLessonsRange, watchLessonsByStatus, fetchScheduledForStudent, watchPackageStarts, setViewer } from "./data.js";
+import { watchStudents, watchLessons, watchNotifications, historyForStudent, fetchLessonsRange, watchLessonsByStatus, fetchScheduledForStudent, watchPackageStarts, setViewer, markNotificationRead } from "./data.js";
 import { esc, toDate, startOfDay, sameDay, dayLabel, monthLabel, fmtTime, fmtDate, fmtDateTime, fmtRelative, openModal as baseOpenModal, showFormError, toast, confirmAction, plural, toLocalInput, isOffline, runOutDate, daysUntil, fmtDateInZone } from "./util.js";
 import { headerHtml, handlePushAction, openNotifications, offlineBarHtml, updateOfflineBar, clearOfflineData } from "./views_common.js";
 import { handleInstallAction } from "./install.js";
@@ -13,6 +13,15 @@ const LOG_LABEL = { start: "Package started", lesson: "Lesson done", package: "N
 // is disposed, so a click is never handled twice and two dialogs never open.
 let activeTutorCleanup = null;
 let activeDocClick = null;
+
+// The Cards/List choice is remembered on this device.
+function readStudentView() {
+  try {
+    return localStorage.getItem("studentView") === "list" ? "list" : "cards";
+  } catch (e) {
+    return "cards";
+  }
+}
 
 // What only the owner (role "tutor") can do: money, packages, accounts, the school's timetable
 // and staff (PLAN section 8.2). For a teacher these controls are taken out of every screen
@@ -88,7 +97,8 @@ export async function renderTutor(root, user, boot) {
     weekStart: mondayOf(new Date()), weekLessons: [],
     reportMonth: monthStart(new Date()), reportLessons: [],
     payments: [], moneyLoaded: false, staff: [], staffLoaded: false, currency: "AED", timezone: "", packageStarts: {}, referrals: [], unmarked: [], unmarkedLoaded: false, cacheUsed: false, archivedView: { students: false, groups: false },
-    groups: [], groupsLoaded: false
+    groups: [], groupsLoaded: false,
+    attn: "", studentFilter: "all", studentView: readStudentView()
   };
   const unsubs = [];
   let timer = null;
@@ -200,6 +210,10 @@ export async function renderTutor(root, user, boot) {
       loadStaff();
     }
     loadGroups();
+    // Lessons that were never marked are looked up right away, so the warning in the Today panel
+    // is there when the page opens and not only after the first action.
+    loadUnmarked();
+    if (owner) loadReferrals();
   }
 
   async function loadSettings() {
@@ -525,33 +539,72 @@ export async function renderTutor(root, user, boot) {
 
   /* ---------- rendering ---------- */
 
+  // The page is redrawn from scratch whenever data changes. These two helpers keep what the tutor is
+  // in the middle of: which menu is open and which button has the keyboard focus.
+  const FOCUS_ATTRS = ["data-act", "data-id", "data-tab", "data-key", "data-filter", "data-view", "data-notif", "data-group", "data-start", "data-kind"];
+
+  function focusSelector(el) {
+    if (el.hasAttribute("data-act")) {
+      return FOCUS_ATTRS.filter((a) => el.hasAttribute(a)).map((a) => "[" + a + '="' + String(el.getAttribute(a)).replace(/["\\]/g, "\\$&") + '"]').join("");
+    }
+    if (el.tagName === "SUMMARY") {
+      if (el.parentElement && el.parentElement.classList.contains("hmenu")) return ".hmenu > summary";
+      const label = el.getAttribute("aria-label");
+      return label ? 'summary[aria-label="' + label.replace(/["\\]/g, "\\$&") + '"]' : "summary";
+    }
+    return "";
+  }
+
+  function menuKey(menu) {
+    if (menu.classList.contains("hmenu")) return "hmenu";
+    const first = menu.querySelector("[data-id]");
+    return first ? "card:" + first.getAttribute("data-id") : "";
+  }
+
+  function captureUi() {
+    const a = document.activeElement;
+    const ui = { menus: [], focus: null };
+    root.querySelectorAll(".hmenu[open], .cardmenu[open]").forEach((m) => { const k = menuKey(m); if (k) ui.menus.push(k); });
+    if (a && a !== document.body && root.contains(a) && a.id !== "search") {
+      const sel = focusSelector(a);
+      if (sel) ui.focus = { sel: sel, inMenu: !!a.closest(".hmenu-list") };
+    }
+    return ui;
+  }
+
+  function restoreUi(ui) {
+    ui.menus.forEach((k) => {
+      const menu = Array.from(root.querySelectorAll(".hmenu, .cardmenu")).find((m) => menuKey(m) === k);
+      if (menu) menu.setAttribute("open", "");
+    });
+    if (!ui.focus) return;
+    const matches = Array.from(root.querySelectorAll(ui.focus.sel));
+    const target = matches.find((m) => !!m.closest(".hmenu-list") === ui.focus.inMenu) || matches[0];
+    if (target && target.offsetParent !== null) target.focus({ preventScroll: true });
+  }
+
   function render() {
     const active = document.activeElement;
     const wasSearch = active && active.id === "search";
     const caret = wasSearch ? active.selectionStart : null;
+    const ui = captureUi();
 
     const pending = state.lessons.filter((l) => l.requestStatus === "pending");
     const unread = state.notifications.filter((n) => !n.read).length;
-    const activeStudents = state.students.filter((s) => !s.paused && !s.archived);
-    const dueCount = activeStudents.filter(needsPackage).length;
-    const week = displayItems(upcoming().filter((l) => toDate(l.start).getTime() < Date.now() + 7 * 86400000)).length;
-    const lessonsLeft = activeStudents.reduce((sum, s) => sum + compute(s).remaining, 0);
+    // The Inbox counts what is waiting for an answer: open lesson requests and unread messages.
+    const inboxCount = pending.length + unreadMessages().length;
 
-    let html = headerHtml(user, unread) + offlineBarHtml();
+    let html = headerHtml(user, unread, '<button class="btn ghost small" data-act="settings">Settings</button>') + offlineBarHtml();
     html += '<div class="wrap">';
-    html += alertsHtml(pending);
-    html += '<div class="stats">' +
-      stat(activeStudents.length, plural(activeStudents.length, "Active student", "Active students"), "") +
-      stat(lessonsLeft, "Lessons left in total", "") +
-      stat(dueCount, "Need a new package", dueCount ? "danger" : "") +
-      stat(week, "Lessons in the next 7 days", "") +
-      "</div>";
+    // The day's lessons come first on the home tab: marking them done is the most frequent job.
+    if (state.tab === "students") html += todayPanelHtml();
+    html += attentionHtml(pending);
     html += '<nav class="tabs">' +
       tabHtml("students", "Students", state.students.filter((s) => !s.archived).length, false) +
       tabHtml("groups", "Groups", state.groups.filter((g) => !g.archived).length, false) +
       tabHtml("schedule", "Schedule", displayItems(upcoming()).length, false) +
-      tabHtml("requests", "Requests", pending.length, pending.length > 0) +
-      tabHtml("reports", "Reports", state.payments.filter((p) => !p.paid).length, state.payments.some((p) => !p.paid)) +
+      tabHtml("requests", "Inbox", inboxCount, inboxCount > 0) +
+      tabHtml("reports", "Money", state.payments.filter((p) => !p.paid).length, state.payments.some((p) => !p.paid)) +
       "</nav>";
     if (state.tab === "students") html += studentsTab();
     else if (state.tab === "groups") html += groupsTab();
@@ -563,6 +616,7 @@ export async function renderTutor(root, user, boot) {
     root.innerHTML = html;
     stripOwnerOnly(root);
     updateOfflineBar();
+    restoreUi(ui);
 
     if (wasSearch) {
       const el = root.querySelector("#search");
@@ -582,40 +636,111 @@ export async function renderTutor(root, user, boot) {
       esc(label) + '<span class="pill' + (hot ? " hot" : "") + '">' + count + "</span></button>";
   }
 
-  function alertsHtml(pending) {
-    let html = "";
-    const due = sortedStudents().filter(needsPackage);
-    if (due.length) {
-      html += '<div class="alert"><h2>' + due.length + " " + plural(due.length, "student needs", "students need") + " a new package</h2><ul>" +
-        due.map((s) => {
-          const c = compute(s);
-          const left = c.remaining <= 0 ? "no lessons left" : c.remaining + " " + plural(c.remaining, "lesson", "lessons") + " left";
-          return '<li><button class="linkish" data-act="details" data-id="' + s.id + '">' + esc(s.name) + "</button> — " + left +
-            (c.finish ? " · runs out " + fmtDateInZone(c.finish, state.timezone) : "") + "</li>";
-        }).join("") + "</ul></div>";
-    }
-    if (pending.length) {
-      html += '<div class="alert warn"><h2>' + pending.length + " open " + plural(pending.length, "request", "requests") + '</h2><ul>' +
-        pending.map((l) => {
-          const s = studentOf(l);
-          return "<li>" + esc(s ? s.name : "Student") + " — " + (l.requestType === "cancel" ? "cancel" : "move") + " " + fmtDateTime(l.start) + "</li>";
-        }).join("") + "</ul></div>";
+  function unreadMessages() {
+    return state.notifications.filter((n) => n.type === "message" && !n.read);
+  }
+
+  // One row of counts that need the tutor's attention. "Need a package" and "ending soon" open a
+  // list of names right here; the others jump to the tab where the work is done.
+  function attentionHtml(pending) {
+    if (!state.students.length) return "";
+    const live = sortedStudents().filter((s) => !s.paused && !s.archived);
+    const due = live.filter(needsPackage);
+    const soon = live.filter((s) => compute(s).status === "soon");
+    const unpaid = state.moneyLoaded ? state.payments.filter((p) => !p.paid) : [];
+    const unpaidTotal = unpaid.reduce((n, p) => n + (Number(p.amount) || 0), 0);
+    const messages = unreadMessages().length;
+
+    const chip = (cls, act, attrs, num, label, expanded) =>
+      '<button type="button" class="chipbtn ' + cls + '" data-act="' + act + '" ' + attrs +
+      (expanded === undefined ? "" : ' aria-expanded="' + expanded + '"') + "><b>" + num + "</b> " + esc(label) + "</button>";
+
+    let chips = "";
+    if (owner && due.length) chips += chip("hot", "attn", 'data-key="due"', due.length, "need a package", state.attn === "due");
+    if (pending.length) chips += chip("hot", "tab", 'data-tab="requests"', pending.length, plural(pending.length, "request", "requests"));
+    if (unpaid.length) chips += chip("warn", "tab", 'data-tab="reports"', unpaidTotal > 0 ? money(unpaidTotal) : unpaid.length, "unpaid");
+    if (messages) chips += chip("", "tab", 'data-tab="requests"', messages, plural(messages, "new message", "new messages"));
+    if (soon.length) chips += chip("", "attn", 'data-key="soon"', soon.length, "ending soon", state.attn === "soon");
+
+    if (!chips) return '<p class="attn-ok">Nothing needs your attention right now.</p>';
+
+    let html = '<div class="attn">' + chips + "</div>";
+    const open = state.attn === "due" ? due : state.attn === "soon" ? soon : [];
+    if (open.length) {
+      html += '<div class="panel attn-list">' + open.map((s) => {
+        const c = compute(s);
+        const left = c.remaining <= 0 ? "no lessons left" : c.remaining + " " + plural(c.remaining, "lesson", "lessons") + " left";
+        return '<div class="row"><div class="row-main"><div class="row-title"><button type="button" class="namelink" data-act="details" data-id="' + esc(s.id) + '">' + esc(s.name) + "</button></div>" +
+          '<div class="row-sub">' + left + (c.finish ? " \u00b7 runs out " + esc(fmtDateInZone(c.finish, state.timezone)) : "") + "</div></div>" +
+          '<div class="row-actions"><button type="button" class="btn small primary" data-act="package" data-id="' + esc(s.id) + '">New package</button></div></div>';
+      }).join("") + "</div>";
     }
     return html;
+  }
+
+  function hasUnpaid(s) {
+    return state.payments.some((p) => p.student === s.id && !p.paid);
+  }
+
+  // The quick filters above the student list. "Need a package" and "ending soon" follow the same
+  // rules as the chips at the top of the page.
+  const STUDENT_FILTERS = [
+    { id: "due", label: "Need a package", test: (s) => needsPackage(s) },
+    { id: "soon", label: "Ending soon", test: (s) => !s.paused && compute(s).status === "soon" },
+    { id: "unpaid", label: "Unpaid", test: (s) => hasUnpaid(s) },
+    { id: "paused", label: "Paused", test: (s) => !!s.paused }
+  ];
+
+  function studentFiltersHtml(current) {
+    const counts = {};
+    STUDENT_FILTERS.forEach((f) => { counts[f.id] = current.filter(f.test).length; });
+    const chip = (id, label, n) => '<button type="button" class="f' + (state.studentFilter === id ? " on" : "") + '" data-act="students-filter" data-filter="' + id +
+      '" aria-pressed="' + (state.studentFilter === id) + '">' + esc(label) + " " + n + "</button>";
+    let html = '<div class="filters">' + chip("all", "All", current.length);
+    STUDENT_FILTERS.forEach((f) => {
+      // A filter with nobody in it is left out, unless it is the one in use.
+      if (f.id === "unpaid" && !state.moneyLoaded) return;
+      // Packages are the owner's job, so a teacher is not shown that filter.
+      if (f.id === "due" && !owner) return;
+      if (counts[f.id] > 0 || state.studentFilter === f.id) html += chip(f.id, f.label, counts[f.id]);
+    });
+    return html + "</div>";
+  }
+
+  // A compact row for each student, for when there are too many cards to scan.
+  function studentRowHtml(s) {
+    const c = compute(s);
+    const next = upcoming(s.id)[0] || null;
+    const badge = s.paused ? '<span class="badge paused">Paused</span>' : '<span class="badge ' + c.status + '">' + LABEL[c.status] + "</span>";
+    const unpaid = hasUnpaid(s) ? '<span class="badge soon">Not paid</span>' : "";
+    const sub = [
+      c.remaining + " / " + s.bought + " left",
+      c.finish ? "runs out " + fmtDateInZone(c.finish, state.timezone) : (c.perWeek > 0 ? "" : "no weekly times"),
+      next ? "next " + fmtDateTime(next.start) : "no lesson scheduled"
+    ].filter(Boolean).join(" \u00b7 ");
+    return '<div class="row student-row s-' + (s.paused ? "paused" : c.status) + '"><div class="row-main"><div class="row-title">' +
+      '<button type="button" class="namelink" data-act="details" data-id="' + esc(s.id) + '">' + esc(s.name) + "</button></div>" +
+      '<div class="row-sub">' + esc(sub) + "</div></div>" +
+      '<div class="row-badges">' + badge + unpaid + (s.archived ? '<span class="badge muted">Archived</span>' : "") + "</div>" +
+      '<div class="card-actions">' + cardActionsHtml(s) + "</div></div>";
   }
 
   function studentsTab() {
     const q = state.search.trim().toLowerCase();
     const archivedCount = state.students.filter((s) => s.archived).length;
-    const list = sortedStudents()
-      .filter((s) => (state.archivedView.students ? !!s.archived : !s.archived))
+    const current = sortedStudents().filter((s) => (state.archivedView.students ? !!s.archived : !s.archived));
+    // Filters are for the current students; the archive is shown whole.
+    const filter = state.archivedView.students ? null : STUDENT_FILTERS.find((f) => f.id === state.studentFilter);
+    const list = current
+      .filter((s) => !filter || filter.test(s))
       .filter((s) => !q || s.name.toLowerCase().indexOf(q) !== -1 || (s.note || "").toLowerCase().indexOf(q) !== -1);
+    const viewBtn = (id, label) => '<button type="button" class="' + (state.studentView === id ? "on" : "") + '" data-act="students-view" data-view="' + id +
+      '" aria-pressed="' + (state.studentView === id) + '">' + label + "</button>";
     let html = '<div class="section-head"><h2>' + (state.archivedView.students ? "Archived students" : "Students") + '</h2><div class="btn-row">' +
       '<input class="search" id="search" type="search" placeholder="Search students" aria-label="Search students" value="' + esc(state.search) + '">' +
+      '<span class="seg" role="group" aria-label="Show students as">' + viewBtn("cards", "Cards") + viewBtn("list", "List") + "</span>" +
       (archivedCount || state.archivedView.students ? '<button class="btn ghost small" data-act="toggle-archived" data-kind="students">' + (state.archivedView.students ? "Show current students" : "Archived (" + archivedCount + ")") + "</button>" : "") +
-      '<button class="btn ghost" data-act="settings">Settings</button>' +
       '<button class="btn primary" data-act="add-student">+ Add student</button></div></div>';
-    html += todayPanelHtml();
     // Without a connection the copy saved on this device is used.
     if (!state.students.length && !state.cacheUsed) {
       const cached = readCache("tutor");
@@ -633,12 +758,16 @@ export async function renderTutor(root, user, boot) {
       return html + '<div class="empty"><h2>No students yet</h2><p>Add your first student with their package and weekly lesson times.</p>' +
         '<button class="btn primary" data-act="add-student">+ Add student</button></div>';
     }
+    if (current.length && !state.archivedView.students) html += studentFiltersHtml(current);
     if (!list.length) {
-      if (state.archivedView.students) {
+      if (state.archivedView.students && !current.length) {
         return html + '<div class="empty"><h2>Nothing is archived</h2><p>Students you archive are kept here, out of the way, and can always be brought back.</p></div>';
       }
-      return html + '<div class="empty"><h2>Nothing to show</h2><p>No students match that search.</p></div>';
+      const why = filter && q ? "this filter and search" : filter ? "this filter" : "that search";
+      return html + '<div class="empty"><h2>Nothing to show</h2><p>No students match ' + why + '.</p>' +
+        (filter || q ? '<button class="btn" data-act="students-clear">' + (filter && q ? "Clear filter and search" : filter ? "Show all students" : "Clear search") + "</button>" : "") + "</div>";
     }
+    if (state.studentView === "list") return html + '<div class="panel list-panel">' + list.map(studentRowHtml).join("") + "</div>";
     return html + '<div class="grid">' + list.map(cardHtml).join("") + "</div>";
   }
 
@@ -650,29 +779,48 @@ export async function renderTutor(root, user, boot) {
     }).sort((a, b) => toDate(a.start) - toDate(b.start));
   }
 
+  // Lessons from days before today that were never marked. They quietly leave the package
+  // count too high, so they are shown even on days without lessons.
+  function unmarkedEarlier() {
+    if (!state.unmarkedLoaded) return [];
+    const today = startOfDay(new Date()).getTime();
+    return state.unmarked.filter((l) => {
+      const d = toDate(l.start);
+      return d && d.getTime() < today;
+    });
+  }
+
+  function unmarkedWarningHtml() {
+    const n = unmarkedEarlier().length;
+    if (!n) return "";
+    return '<div class="warnrow"><span><b>' + n + " " + plural(n, "lesson", "lessons") + " from earlier days " + (n === 1 ? "was" : "were") +
+      " never marked.</b> Package counts may be off.</span>" +
+      '<button class="btn small" data-act="review-unmarked">Review</button></div>';
+  }
+
   // The lessons of the day in one place, so the tutor does not have to hunt through the calendar.
   function todayPanelHtml() {
     const items = displayItems(todayLessons());
     const done = items.filter((it) => it.members.every((l) => l.status === "done")).length;
-    let html = '<div class="panel" style="margin-bottom:16px"><div class="day-head">Today · ' + esc(fmtDate(new Date())) +
-      (items.length ? " · " + done + " of " + items.length + " done" : "") + "</div>";
+    let html = '<div class="panel" style="margin-bottom:16px"><div class="day-head">Today \u00b7 ' + esc(fmtDate(new Date())) +
+      (items.length ? " \u00b7 " + done + " of " + items.length + " done" : "") + "</div>";
+    html += unmarkedWarningHtml();
     if (!items.length) {
       html += '<div class="row"><div class="row-main"><div class="row-sub">No lessons scheduled today.</div></div></div>';
       return html + "</div>";
     }
     html += dayDoneHtml(todayLessons(), dayKey(new Date()));
-    if (state.unmarkedLoaded && state.unmarked.length) {
-      html += '<p class="hint" style="margin-top:8px">' + state.unmarked.length + " " + plural(state.unmarked.length, "lesson", "lessons") +
-        " from earlier days " + (state.unmarked.length === 1 ? "was" : "were") + " never marked. You can clear them in the Schedule tab.</p>";
-    }
     html += items.map((item) => {
       if (item.kind === "group") return groupBlockHtml(item);
       const l = item.lesson;
       const s = studentOf(l);
       const isDone = l.status === "done";
+      const name = s
+        ? '<button type="button" class="namelink" data-act="details" data-id="' + esc(s.id) + '">' + esc(s.name) + "</button>"
+        : "Unknown student";
       return '<div class="row' + (isDone ? " done" : "") + '"><div class="time">' + esc(fmtTime(toDate(l.start))) + "</div>" +
-        '<div class="row-main"><div class="row-title">' + esc(s ? s.name : "Unknown student") + "</div>" +
-        '<div class="row-sub">' + l.duration + " min" + (l.note ? " · " + esc(l.note) : "") + "</div></div>" +
+        '<div class="row-main"><div class="row-title">' + name + "</div>" +
+        '<div class="row-sub">' + l.duration + " min" + (l.note ? " \u00b7 " + esc(l.note) : "") + "</div></div>" +
         statusBadge(l) +
         '<div class="row-actions">' + (!mayAct(l) ? "" :
           (isDone
@@ -740,17 +888,39 @@ export async function renderTutor(root, user, boot) {
       metricsHtml +
       hint +
       over +
-      '<div class="card-actions">' +
-        (teachesStudent(s) || groupsOf(s.id).some((g) => teachesGroup(g.id))
-          ? '<button class="btn small primary" data-act="lesson-done" data-id="' + s.id + '">Lesson done</button>' : "") +
-        '<button class="btn small" data-act="package" data-id="' + s.id + '">New package</button>' +
-        '<button class="btn small ghost" data-act="adjust" data-id="' + s.id + '">Adjust</button>' +
-        '<button class="btn small ghost" data-act="details" data-id="' + s.id + '">Details</button>' +
-        '<button class="btn small ghost" data-act="edit-student" data-id="' + s.id + '">Edit</button>' +
-        (s.archived
-          ? '<button class="btn small ghost" data-act="restore-student" data-id="' + s.id + '">Restore</button>'
-          : '<button class="btn small ghost" data-act="archive-student" data-id="' + s.id + '">Archive</button>') +
-      "</div></article>";
+      '<div class="card-actions">' + cardActionsHtml(s) + "</div></article>";
+  }
+
+  // A card shows three things: the action this student most likely needs, Details, and a menu
+  // with everything else. The owner sees "New package" up front for a student who needs one.
+  // A teacher sees "Lesson done" for their own students; the owner-only buttons are removed
+  // from the page anyway, so the menu is left out when it would be empty.
+  function cardActionsHtml(s) {
+    const btn = (act, label, cls) => '<button type="button" class="btn small ' + cls + '" data-act="' + act + '" data-id="' + esc(s.id) + '">' + label + "</button>";
+    const canTeach = teachesStudent(s) || groupsOf(s.id).some((g) => teachesGroup(g.id));
+    const lessonDone = canTeach ? [btn("lesson-done", "Lesson done", "ghost")] : [];
+    const newPackage = btn("package", "New package", "ghost");
+    const adjust = btn("adjust", "Adjust", "ghost");
+    const edit = btn("edit-student", "Edit", "ghost");
+    const archive = btn("archive-student", "Archive", "ghost");
+    let main = "";
+    let rest;
+    if (s.archived) {
+      main = btn("restore-student", "Restore", "primary");
+      rest = lessonDone.concat([newPackage, adjust, edit]);
+    } else if (owner && needsPackage(s)) {
+      main = btn("package", "New package", "primary");
+      rest = lessonDone.concat([adjust, edit, archive]);
+    } else if (canTeach) {
+      main = btn("lesson-done", "Lesson done", "primary");
+      rest = [newPackage, adjust, edit, archive];
+    } else {
+      rest = [newPackage, adjust, edit, archive];
+    }
+    if (!owner) rest = [];
+    return main + btn("details", "Details", "") + (rest.length
+      ? '<details class="cardmenu"><summary class="btn small ghost" aria-label="More actions for ' + esc(s.name) + '">\u22ef</summary>' +
+        '<div class="cardmenu-list">' + rest.join("") + "</div></details>" : "");
   }
 
   function statusBadge(lesson) {
@@ -1251,10 +1421,17 @@ export async function renderTutor(root, user, boot) {
     const unpaidTotal = unpaid.reduce((n, p) => n + (Number(p.amount) || 0), 0);
     const anyPrice = state.payments.some((p) => Number(p.amount) > 0);
 
-    let html = '<div class="section-head"><h2>Reports</h2><div class="btn-row">' +
+    // The tab is called Money, so it opens with what is owed, then the month's report, then every payment.
+    let html = "";
+    if (owner) {
+      html += '<div class="section-head"><h2>Money to collect</h2><div class="btn-row">' +
+        '<button class="btn" data-act="export" data-kind="payments">Download payments</button></div></div>';
+      html += moneyToCollectHtml();
+    }
+
+    html += '<div class="section-head" style="margin-top:24px"><h2>Monthly report</h2><div class="btn-row">' +
       '<button class="btn" data-act="export" data-kind="lessons">Download lessons</button>' +
-      '<button class="btn" data-act="export" data-kind="history">Download package history</button>' +
-      '<button class="btn" data-act="export" data-kind="payments">Download payments</button></div></div>';
+      '<button class="btn" data-act="export" data-kind="history">Download package history</button></div></div>';
     html += '<div class="cal-head"><div class="cal-nav">' +
       '<button class="btn small" data-act="report-prev" aria-label="Previous month">&larr;</button>' +
       '<button class="btn small" data-act="report-next" aria-label="Next month">&rarr;</button>' +
@@ -1266,8 +1443,6 @@ export async function renderTutor(root, user, boot) {
       (!owner ? "" : stat(state.moneyLoaded ? (anyPrice ? money(income) : "No prices yet") : "…", "Paid in " + esc(monthLabel(month)), "") +
       stat(state.moneyLoaded ? (anyPrice ? money(unpaidTotal) : (unpaid.length ? "No prices yet" : "All paid")) : "…", plural(unpaid.length, "Package not paid", "Packages not paid"), unpaid.length ? "warn" : "")) +
       "</div>";
-
-    if (owner) html += '<div class="section-head" style="margin-top:20px"><h2>Money to collect</h2></div>' + moneyToCollectHtml();
 
     html += '<div class="section-head" style="margin-top:8px"><h2>Lessons in ' + esc(monthLabel(month)) + "</h2></div>";
     html += rows.length
@@ -1348,48 +1523,41 @@ export async function renderTutor(root, user, boot) {
     render();
   }
 
+  // The Inbox: what is waiting for an answer. Lesson requests first, because they need a decision.
   function requestsTab(pending) {
     const messages = state.notifications.filter((n) => n.type === "message");
-    let html = '<div class="section-head"><h2>Messages from students</h2></div>';
-    if (!messages.length) {
-      html += '<div class="empty"><p>No messages yet. A student can write to you from their own page.</p></div>';
-    } else {
-      html += '<div class="panel">' + messages.slice(0, 20).map((n) => {
-        const meta = n.meta || {};
-        return '<div class="row"><div class="row-main"><div class="row-title">' + esc(n.title) + "</div>" +
-          (n.body ? '<div class="row-sub">' + esc(n.body) + "</div>" : "") +
-          '<div class="row-sub">' + esc(fmtRelative(n.created)) + "</div></div>" +
-          '<div class="row-actions">' + (meta.studentId && teachesStudent(byId(meta.studentId)) ? '<button class="btn small" data-act="reply-message" data-id="' + esc(meta.studentId) + '">Reply</button>' : "") + "</div></div>";
-      }).join("") + "</div>";
-    }
-    const refs = state.referrals || [];
-    html += '<div class="section-head" style="margin-top:20px"><h2>Referrals</h2></div>';
-    if (!refs.length) {
-      html += '<div class="empty"><p>No referrals yet. A student can share their own link to bring a friend.</p></div>';
-    } else {
-      html += '<div class="panel">' + refs.map((r) => {
-        const when = r.createdAt ? fmtRelative(r.createdAt) : "";
-        const what = r.bonus ? '<span class="badge ok">Free lesson given</span>'
-          : r.skipped ? '<span class="badge muted">No bonus left</span>'
-          : '<span class="badge pending">Waiting for a package of 10 lessons or more</span>';
-        return '<div class="row"><div class="row-main"><div class="row-title">' + esc(r.referrer) + " referred " + esc(r.newStudent) + "</div>" +
-          '<div class="row-sub">' + esc(when) + (r.note ? " · " + esc(r.note) : "") + "</div></div>" +
-          '<div class="row-actions">' + what + "</div></div>";
-      }).join("") + "</div>";
-    }
-    html += '<div class="section-head" style="margin-top:20px"><h2>Requests</h2></div>';
+    let html = '<div class="section-head"><h2>Lesson requests</h2></div>';
     if (!pending.length) {
-      return html + '<div class="empty"><h2>No open requests</h2><p>When a student asks to move or cancel a lesson, it appears here for you to approve.</p></div>';
+      html += '<div class="empty"><h2>No open requests</h2><p>When a student asks to move or cancel a lesson, it appears here for you to approve.</p></div>';
+    } else {
+      html += '<div class="panel">' + pending.map((lesson) => {
+        const s = studentOf(lesson);
+        const what = lesson.requestType === "cancel" ? "Cancel this lesson" : "Move to " + fmtDateTime(lesson.requestStart);
+        return '<div class="row"><div class="row-main"><div class="row-title">' + esc(s ? s.name : "Student") + "</div>" +
+          '<div class="row-sub">Currently ' + esc(fmtDateTime(lesson.start)) + " \u00b7 " + esc(what) +
+          (lesson.requestNote ? " \u00b7 \u201c" + esc(lesson.requestNote) + "\u201d" : "") + "</div></div>" +
+          '<div class="row-actions">' + (!mayAct(lesson) ? '<span class="badge muted">For their teacher</span>' :
+            '<button class="btn small primary" data-act="approve" data-id="' + lesson.id + '">Approve</button>' +
+            '<button class="btn small ghost" data-act="decline" data-id="' + lesson.id + '">Decline</button>') +
+          "</div></div>";
+      }).join("") + "</div>";
     }
-    return html + '<div class="panel">' + pending.map((lesson) => {
-      const s = studentOf(lesson);
-      const what = lesson.requestType === "cancel" ? "Cancel this lesson" : "Move to " + fmtDateTime(lesson.requestStart);
-      return '<div class="row"><div class="row-main"><div class="row-title">' + esc(s ? s.name : "Student") + "</div>" +
-        '<div class="row-sub">Currently ' + esc(fmtDateTime(lesson.start)) + " · " + esc(what) +
-        (lesson.requestNote ? " · “" + esc(lesson.requestNote) + "”" : "") + "</div></div>" +
-        '<div class="row-actions">' + (!mayAct(lesson) ? '<span class="badge muted">For their teacher</span>' :
-          '<button class="btn small primary" data-act="approve" data-id="' + lesson.id + '">Approve</button>' +
-          '<button class="btn small ghost" data-act="decline" data-id="' + lesson.id + '">Decline</button>') +
+
+    html += '<div class="section-head" style="margin-top:20px"><h2>Messages from students</h2></div>';
+    if (!messages.length) {
+      return html + '<div class="empty"><p>No messages yet. A student can write to you from their own page.</p></div>';
+    }
+    return html + '<div class="panel">' + messages.slice(0, 20).map((n) => {
+      const meta = n.meta || {};
+      const fresh = !n.read;
+      const mayReply = meta.studentId && teachesStudent(byId(meta.studentId));
+      return '<div class="row' + (fresh ? " unread" : "") + '"><div class="row-main"><div class="row-title">' + esc(n.title) +
+          (fresh ? ' <span class="badge accent">New</span>' : "") + "</div>" +
+        (n.body ? '<div class="row-sub">' + esc(n.body) + "</div>" : "") +
+        '<div class="row-sub">' + esc(fmtRelative(n.created)) + "</div></div>" +
+        '<div class="row-actions">' +
+          (mayReply ? '<button class="btn small primary" data-act="reply-message" data-id="' + esc(meta.studentId) + '" data-notif="' + esc(n.id) + '">Reply</button>' : "") +
+          (fresh ? '<button class="btn small ghost" data-act="mark-read" data-notif="' + esc(n.id) + '">Mark read</button>' : "") +
         "</div></div>";
     }).join("") + "</div>";
   }
@@ -1621,6 +1789,24 @@ export async function renderTutor(root, user, boot) {
     });
   }
 
+  // Who this student referred and who referred them, with what became of each referral.
+  function referralsHtml(studentId) {
+    const refs = state.referrals || [];
+    const by = refs.find((r) => r.newStudentId === studentId) || null;
+    const brought = refs.filter((r) => r.referrerId === studentId);
+    if (!by && !brought.length) return '<p class="hint">No referrals yet.</p>';
+    const status = (r) => r.bonus ? '<span class="badge ok">Free lesson given</span>'
+      : r.skipped ? '<span class="badge muted">No bonus left</span>'
+      : '<span class="badge pending">Waiting for a package of 10 lessons or more</span>';
+    const line = (text, r) => '<div class="row"><div class="row-main"><div class="row-title">' + text + "</div>" +
+      '<div class="row-sub">' + esc(r.createdAt ? fmtRelative(r.createdAt) : "") + (r.note ? " \u00b7 " + esc(r.note) : "") + "</div></div>" +
+      '<div class="row-actions">' + status(r) + "</div></div>";
+    let html = '<div class="panel">';
+    if (by) html += line("Referred by " + esc(by.referrer), by);
+    html += brought.map((r) => line("Referred " + esc(r.newStudent), r)).join("");
+    return html + "</div>";
+  }
+
   async function openDetails(id) {
     const s = byId(id);
     if (!s) return;
@@ -1676,6 +1862,7 @@ export async function renderTutor(root, user, boot) {
         metric(s.inviteEmail || "—", "invite email") +
       "</div>" +
       '<div class="section-title">Student account</div>' + accountHtml +
+      (owner ? '<div class="section-title">Referrals</div>' + referralsHtml(s.id) : "") +
       (owner ? '<div class="section-title">Cover</div>' + coverHtml(s) : "") +
       '<div class="section-title">Package history</div>' +
       (history.length
@@ -2630,6 +2817,23 @@ export async function renderTutor(root, user, boot) {
       else if (state.tab === "reports") loadReport();
       else if (state.tab === "groups") loadGroups();
       render();
+    } else if (act === "attn") {
+      const key = btn.getAttribute("data-key");
+      state.attn = state.attn === key ? "" : key;
+      render();
+    } else if (act === "students-filter") {
+      // Pressing the filter that is already on turns it off.
+      const f = btn.getAttribute("data-filter");
+      state.studentFilter = state.studentFilter === f ? "all" : f;
+      render();
+    } else if (act === "students-clear") {
+      state.studentFilter = "all";
+      state.search = "";
+      render();
+    } else if (act === "students-view") {
+      state.studentView = btn.getAttribute("data-view") === "list" ? "list" : "cards";
+      try { localStorage.setItem("studentView", state.studentView); } catch (err) { /* not remembered */ }
+      render();
     } else if (act === "toggle-archived") {
       const kind = btn.getAttribute("data-kind") || "students";
       state.archivedView[kind] = !state.archivedView[kind];
@@ -2858,7 +3062,18 @@ export async function renderTutor(root, user, boot) {
         btn.disabled = false;
       }
     } else if (act === "reply-message") {
+      // Answering a message also takes it off the unread count.
+      const notif = btn.getAttribute("data-notif");
+      if (notif) markNotificationRead(notif).catch(() => {});
       openMessage(id);
+    } else if (act === "mark-read") {
+      btn.disabled = true;
+      try {
+        await markNotificationRead(btn.getAttribute("data-notif"));
+      } catch (err) {
+        toast("Could not update", "error");
+        btn.disabled = false;
+      }
     } else if (act === "record-payment") {
       openRecordPayment(id);
     } else if (act === "edit-payment") {
@@ -2945,6 +3160,12 @@ export async function renderTutor(root, user, boot) {
       if (item) openGroupNote(item);
     } else if (act === "settings") {
       openSettings();
+    } else if (act === "review-unmarked") {
+      state.tab = "schedule";
+      load();
+      render();
+      const list = root.querySelector(".unmarked-list");
+      if (list) list.scrollIntoView({ behavior: "smooth", block: "start" });
     } else if (act === "week-prev" || act === "week-next" || act === "week-today") {
       if (act === "week-today") state.weekStart = mondayOf(new Date());
       else {
