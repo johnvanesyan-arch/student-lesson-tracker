@@ -1479,6 +1479,7 @@ export async function renderTutor(root, user, boot) {
         : "Your rate: " + esc(rateText(t)) + ".") + (t.unpriced ? " " + t.unpriced + " " + plural(t.unpriced, "lesson has", "lessons have") + " no rate yet." : "") + "</p>";
       return html + '<div class="panel">' + payLinesHtml(t) + "</div>";
     }
+    html += profitHtml(p);
     html += '<div class="section-head" style="margin-top:24px"><h2>Teacher pay</h2></div>';
     const staffRows = p.teachers.filter((t) => t.role === "teacher" || t.lines.length);
     html += staffRows.length
@@ -1501,6 +1502,31 @@ export async function renderTutor(root, user, boot) {
           '<button type="button" class="btn small primary" data-act="pay-assign" data-ids="' + esc(u.lessonIds.join(",")) + '">Save</button></div></div>').join("") +
         "</div>";
     }
+    return html;
+  }
+
+  // Owner: what the month's lessons earned, what the teachers cost, and the difference,
+  // overall and per teacher. Cash in (packages paid this month) is shown alongside.
+  function profitHtml(p) {
+    const f = p.profit;
+    if (!f) return "";
+    let html = '<div class="section-head" style="margin-top:24px"><h2>Profit</h2></div>';
+    html += '<div class="stats">' +
+      stat(esc(payMoney(f.earned)), "Earned from lessons used", "") +
+      stat(esc(payMoney(f.pay)), "Teacher pay", "") +
+      stat(esc(payMoney(f.profit)), "Profit", f.profit < 0 ? "warn" : "") +
+      stat(esc(payMoney(f.cashIn)), "Cash in (packages paid)", "") + "</div>";
+    const rows = f.byTeacher.filter((t) => t.earned || t.pay);
+    if (rows.length) {
+      html += '<div class="panel"><table class="log"><thead><tr><th>Teacher</th><th class="num">Earned</th><th class="num">Pay</th><th class="num">Profit</th></tr></thead><tbody>' +
+        rows.map((t) => "<tr><td>" + esc(t.name) + (t.self ? " (you)" : "") + '</td><td class="num">' + esc(payMoney(t.earned)) + '</td><td class="num">' +
+          esc(payMoney(t.pay)) + '</td><td class="num">' + esc(payMoney(t.profit)) + "</td></tr>").join("") +
+        (f.unassignedEarned ? '<tr><td>Not decided yet (see below)</td><td class="num">' + esc(payMoney(f.unassignedEarned)) + '</td><td class="num">—</td><td class="num">—</td></tr>' : "") +
+        "</tbody></table></div>";
+    }
+    html += '<p class="hint">Earned is an estimate: each lesson used (done, no-show or late cancel) is valued at the student\'s price per lesson from their latest package before it, paid yet or not. ' +
+      "Free packages are left out. Cash in is what was paid this month, which can be for lessons in other months." +
+      (f.unpricedLessons ? " " + f.unpricedLessons + " " + plural(f.unpricedLessons, "lesson has", "lessons have") + " no package price, so " + (f.unpricedLessons === 1 ? "it counts" : "they count") + " as 0." : "") + "</p>";
     return html;
   }
 

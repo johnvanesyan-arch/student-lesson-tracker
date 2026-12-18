@@ -781,3 +781,12 @@ refuses the late approval and suggests waiving. Groups: students cannot cancel; 
 the lesson still counts, and "Done for all" records those members as no-shows. A whole-group move keeps
 everyone's credit (unchanged). Not covered: a late *move* request, and staff cancelling directly (staff
 choose: Cancel keeps the credit, No-show uses it).
+
+**Profit per month (18 Dec 2026).** Owner only, in Money under the monthly report (`GET /pay` returns
+`profit`; teachers get `null` and never see prices). Earned = each lesson record used that month (done,
+no-show, late cancel; a group session counts each member's record) valued at that student's amount ÷ size
+from their latest package with a price created before the lesson (the earliest if none is older), paid or
+not. Free packages are ignored; a student with no priced package counts as 0 and is reported. Profit =
+earned − teacher pay, overall and per teacher (by who taught). Cash in = packages marked paid that month,
+shown alongside because it can cover other months. Limits: an estimate, not accounting; owner's own
+lessons show pay 0 unless the owner sets a rate for themself.

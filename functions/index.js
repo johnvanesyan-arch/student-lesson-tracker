@@ -3833,6 +3833,20 @@ app.get("/pay", wrap(async (req, res) => {
   const lessons = snap.docs.map((d) => Object.assign({ id: d.id }, d.data()))
     .filter((l) => PAID_STATUSES.indexOf(l.status) !== -1 && (!me.orgId || !l.orgId || l.orgId === me.orgId));
 
+  // The owner also gets what the month's lessons earned (each lesson record at its student's
+  // price per lesson) and the cash that came in; teachers never get prices.
+  const prices = owner ? await lessonPriceIndex(me.orgId) : null;
+  const earnedFor = (l) => {
+    if (!prices) return null;
+    const list = prices[l.student];
+    if (!list || !list.length) return null;
+    const at = toDate(l.start).getTime();
+    let pick = list[0];
+    for (const p of list) if (p.at <= at) pick = p;
+    return pick.perLesson;
+  };
+  let unpricedRecords = 0;
+
   // One group session is one paid lesson, however many members it has.
   const map = await studentsMap();
   const groupCache = {};
@@ -3848,25 +3862,31 @@ app.get("/pay", wrap(async (req, res) => {
         if (groupCache[l.group] === undefined) groupCache[l.group] = await getGroup(l.group);
         const g = groupCache[l.group];
         sessions[key] = { group: true, start: start, minutes: Number(l.duration) || 60, name: (g && g.name) || l.groupName || "Group",
-          who: who, fallback: legacyTeacher(g, ownerUidOf(staffSnap, me)), lessonIds: [] };
+          who: who, fallback: legacyTeacher(g, ownerUidOf(staffSnap, me)), lessonIds: [], earned: 0 };
         items.push(sessions[key]);
       }
       if (!sessions[key].who && who) sessions[key].who = who;
       sessions[key].lessonIds.push(l.id);
+      const e = earnedFor(l);
+      if (e === null) unpricedRecords += 1; else sessions[key].earned += e;
     } else {
       const st = map[l.student];
+      const e = earnedFor(l);
+      if (e === null) unpricedRecords += 1;
       items.push({ group: false, noShow: !!l.noShow, lateCancel: !!l.lateCancel, start: start, minutes: Number(l.duration) || 60, name: st ? st.name : "Student",
-        who: who, fallback: legacyTeacher(st, ownerUidOf(staffSnap, me)), lessonIds: [l.id], studentId: l.student });
+        who: who, fallback: legacyTeacher(st, ownerUidOf(staffSnap, me)), lessonIds: [l.id], studentId: l.student, earned: e || 0 });
     }
   }
 
   const rows = {};
   const unassigned = [];
+  let unassignedEarned = 0;
   items.sort((a, b) => a.start - b.start);
   for (const it of items) {
     const uid = it.who === null ? it.fallback : it.who;
     if (!uid) {
       if (owner) unassigned.push({ date: iso(it.start), name: it.name, group: it.group, minutes: it.minutes, lessonIds: it.lessonIds });
+      unassignedEarned += it.earned || 0;
       continue;
     }
     const u = staff[uid];
@@ -3874,9 +3894,10 @@ app.get("/pay", wrap(async (req, res) => {
     if (!rows[uid]) {
       rows[uid] = { uid: uid, name: u.name || u.email || "", role: u.role, self: uid === me.uid,
         payRate: typeof u.payRate === "number" ? u.payRate : null, groupPayRate: typeof u.groupPayRate === "number" ? u.groupPayRate : null,
-        lessons: 0, groupLessons: 0, minutes: 0, amount: 0, unpriced: 0, lines: [] };
+        lessons: 0, groupLessons: 0, minutes: 0, amount: 0, unpriced: 0, earned: 0, lines: [] };
     }
     const r = rows[uid];
+    r.earned += it.earned || 0;
     const rate = rateAt(u, it.start, it.group);
     const amount = rate === null ? null : Math.round(rate * it.minutes / 60 * 100) / 100;
     if (it.group) r.groupLessons += 1; else r.lessons += 1;
@@ -3892,7 +3913,21 @@ app.get("/pay", wrap(async (req, res) => {
       lessons: 0, groupLessons: 0, minutes: 0, amount: 0, unpriced: 0, lines: [] };
   }
   const list = Object.keys(rows).map((k) => rows[k]).sort((a, b) => (a.self === b.self ? a.name.localeCompare(b.name) : a.self ? 1 : -1));
-  res.json({ month: year + "-" + String(month).padStart(2, "0"), currency: settings.currency, teachers: list, unassigned: owner ? unassigned : [] });
+  const round = (n) => Math.round(n * 100) / 100;
+  let profit = null;
+  if (owner) {
+    const paySnap = await db.collection("payments").where("paidAt", ">=", TS.fromDate(from)).where("paidAt", "<", TS.fromDate(to)).get();
+    const cashIn = paySnap.docs.map((d) => d.data())
+      .filter((p) => p.paid && (!me.orgId || !p.orgId || p.orgId === me.orgId))
+      .reduce((n, p) => n + (Number(p.amount) || 0), 0);
+    const byTeacher = list.map((t) => ({ uid: t.uid, name: t.name, self: t.self, earned: round(t.earned), pay: t.amount, profit: round(t.earned - t.amount) }));
+    const earned = round(list.reduce((n, t) => n + t.earned, 0) + unassignedEarned);
+    const pay = round(list.reduce((n, t) => n + t.amount, 0));
+    profit = { cashIn: round(cashIn), earned: earned, pay: pay, profit: round(earned - pay), unassignedEarned: round(unassignedEarned),
+      unpricedLessons: unpricedRecords, byTeacher: byTeacher };
+  }
+  list.forEach((t) => { delete t.earned; });
+  res.json({ month: year + "-" + String(month).padStart(2, "0"), currency: settings.currency, teachers: list, unassigned: owner ? unassigned : [], profit: profit });
 }));
 
 // The owner says who taught lessons that are already paid (done): one lesson, or every
@@ -3915,6 +3950,25 @@ app.post("/pay/taught-by", wrap(async (req, res) => {
   if (!changed) return res.status(400).json({ error: "Only lessons marked done can be given a teacher." });
   res.json({ ok: true, changed: changed });
 }));
+
+// Per student, the price per lesson of each package that cost something (free packages, such as
+// referral rewards, are left out), oldest first. A lesson is valued at the latest one bought before
+// it, or the first one for anything earlier. An estimate: lessons are not tied to a package.
+async function lessonPriceIndex(orgId) {
+  const snap = await db.collection("payments").get();
+  const out = {};
+  snap.docs.forEach((d) => {
+    const p = d.data();
+    if (orgId && p.orgId && p.orgId !== orgId) return;
+    const amount = Number(p.amount) || 0;
+    const size = Number(p.size) || 0;
+    const at = toDate(p.createdAt);
+    if (amount <= 0 || size <= 0 || !at || !p.student) return;
+    (out[p.student] = out[p.student] || []).push({ at: at.getTime(), perLesson: amount / size });
+  });
+  Object.keys(out).forEach((k) => out[k].sort((a, b) => a.at - b.at));
+  return out;
+}
 
 // The owner's uid, for lessons from before "who taught" was recorded with nobody assigned.
 function ownerUidOf(staffSnap, me) {

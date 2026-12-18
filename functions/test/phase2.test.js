@@ -962,3 +962,51 @@ test("group: 'Done for all' records members who said they cannot attend as no-sh
   assert.equal(l.status, "done");
   assert.equal(l.noShow, true);
 });
+
+/* ---------- profit ---------- */
+
+test("profit: lessons valued at the latest paid-for package price, minus teacher pay, per teacher; owner only", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  const now = new Date();
+  const day = (d, h) => Timestamp.fromDate(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), d, h || 10)));
+  const month = now.getUTCFullYear() + "-" + String(now.getUTCMonth() + 1).padStart(2, "0");
+  // Lessons on the 10th (group, both members), 11th (sA own), 12th (sB own).
+  await db.doc("groups/g").update({ members: ["sA", "sB"] });
+  await db.doc("lessons/lA_group").update({ start: day(10) });
+  await db.doc("lessons/lB_group").set({ student: "sB", user: "", orgId: "org1", teacherIds: ["tB"], status: "scheduled",
+    start: day(10), duration: 60, source: "group", group: "g", groupName: "G", note: "", requestStatus: "" });
+  await db.doc("lessons/lA_own").update({ start: day(11) });
+  await db.doc("lessons/lB").update({ start: day(12) });
+  // sA: 500 for 10 (50 each). sB: 400 for 10 (40) long ago; 600 for 10 (60) bought on the 11th; a free one on the 11th too.
+  const pay = (id, student, amount, size, createdAt, paidAt) => db.doc("payments/" + id).set({ student: student, orgId: "org1", amount: amount, size: size,
+    paid: !!paidAt, paidAt: paidAt || null, createdAt: createdAt, note: "" });
+  await pay("p1", "sA", 500, 10, at(-24 * 400));
+  await pay("p2", "sB", 400, 10, at(-24 * 400));
+  await pay("p3", "sB", 600, 10, day(11), day(11));
+  await pay("p4", "sB", 0, 1, day(11, 12), day(11, 12));
+  await call("owner", "POST", "/tutors/tA/pay", { rate: 60 });
+  await call("owner", "POST", "/tutors/tB/pay", { rate: 50, groupRate: 80 });
+
+  assert.equal((await call("tB", "POST", "/group-lessons/done", { groupId: "g", start: day(10).toDate().toISOString() })).status, 200);
+  assert.equal((await call("tA", "POST", "/students/sA/lesson-done", { lessonId: "lA_own" })).status, 200);
+  assert.equal((await call("tB", "POST", "/students/sB/lesson-done", { lessonId: "lB" })).status, 200);
+
+  const r = await call("owner", "GET", "/pay?month=" + month);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const f = r.body.profit;
+  // Group: sA 50 + sB 40 (the 60 package came after) = 90, pay 80. sA own: 50, pay 60. sB own: 60, pay 50.
+  const tA = f.byTeacher.find((t) => t.uid === "tA");
+  const tB = f.byTeacher.find((t) => t.uid === "tB");
+  assert.deepEqual([tA.earned, tA.pay, tA.profit], [50, 60, -10]);
+  assert.deepEqual([tB.earned, tB.pay, tB.profit], [150, 130, 20]);
+  assert.equal(f.earned, 200);
+  assert.equal(f.pay, 190);
+  assert.equal(f.profit, 10);
+  assert.equal(f.cashIn, 600);
+  assert.equal(f.unpricedLessons, 0);
+
+  // Teachers get no prices or profit.
+  const t = await call("tB", "GET", "/pay?month=" + month);
+  assert.equal(t.body.profit, null);
+  assert.equal(t.body.teachers[0].earned, undefined);
+});
