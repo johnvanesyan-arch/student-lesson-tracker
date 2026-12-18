@@ -1153,7 +1153,8 @@ export async function renderTutor(root, user, boot) {
       '<div class="card-head"><div><h3>' + esc(g.name) + "</h3>" + (g.note ? '<p class="note">' + esc(g.note) + "</p>" : "") +
         '<div class="card-tags"><span class="badge accent">' + members.length + (g.maxSize ? " / " + g.maxSize : "") + " " + plural(members.length, "student", "students") + "</span>" +
         (g.paused ? '<span class="badge paused">Paused</span>' : "") +
-        (g.archived ? '<span class="badge muted">Archived</span>' : "") + "</div></div>" +
+        (g.archived ? '<span class="badge muted">Archived</span>' : "") +
+        (owner && g.waiting ? '<span class="badge pending">' + g.waiting + " waiting</span>" : "") + "</div></div>" +
         '<div class="card-badges">' + (g.callUrl ? '<span class="badge ok">Call link set</span>' : '<span class="badge muted">No call link</span>') + coverBadges(g) + "</div></div>" +
       nextHtml +
       '<p class="pkg-line"><span><b>' + esc(slotText(g.slots)) + "</b></span></p>" +
@@ -2005,8 +2006,11 @@ export async function renderTutor(root, user, boot) {
       (help ? '<div class="help">' + esc(help) + "</div>" : "") + "</div>";
   }
 
-  function openStudentForm(student) {
-    const s = student || { name: "", note: "", bought: 10, remaining: 10, perWeek: 1, threshold: 2, paused: false, slots: [], inviteEmail: "" };
+  // opts.prefill fills a new student's form (e.g. from a waiting-list enquiry); opts.onCreated
+  // gets the new student once saved.
+  function openStudentForm(student, opts) {
+    opts = opts || {};
+    const s = student || Object.assign({ name: "", note: "", bought: 10, remaining: 10, perWeek: 1, threshold: 2, paused: false, slots: [], inviteEmail: "" }, opts.prefill || {});
     const body =
       field("fName", "Student name", "text", s.name, 'maxlength="120" required') +
       '<div class="row2">' +
@@ -2101,6 +2105,12 @@ export async function renderTutor(root, user, boot) {
           const res = await sendWithClash((allowClash) => api("POST", "/api/students", Object.assign({ allowClash: allowClash }, payload)));
           if (!res) return;
           loadMoney();
+          if (opts.onCreated) {
+            modal.close();
+            await opts.onCreated(res.student);
+            load();
+            return;
+          }
         }
         toast(student ? "Saved" : "Student added");
         modal.close();
@@ -3081,6 +3091,32 @@ export async function renderTutor(root, user, boot) {
   }
 
 
+  function waitlistHtml(list, place, students) {
+    let html = "";
+    if (list.length) {
+      html += '<div class="panel" style="margin-bottom:10px">' + list.map((w, i) =>
+        '<div class="row"><div class="row-main"><div class="row-title">' + (i + 1) + ". " + esc(w.name) +
+          (w.enquiry ? ' <span class="badge muted">Enquiry</span>' : "") + "</div>" +
+        '<div class="row-sub">' + ["Waiting since " + esc(fmtDate(new Date(w.since))), w.contact ? esc(w.contact) : "", w.note ? "\u201c" + esc(w.note) + "\u201d" : ""].filter(Boolean).join(" · ") + "</div></div>" +
+        '<div class="row-actions">' +
+          '<button type="button" class="btn small' + (place ? " primary" : "") + '" data-wl="join" data-wl-id="' + esc(w.id) + '"' + (place ? "" : ' disabled title="The group is full"') + ">" +
+            (w.enquiry ? "Make student and add" : "Add to group") + "</button>" +
+          '<button type="button" class="btn small ghost" data-wl="remove" data-wl-id="' + esc(w.id) + '">Remove</button></div></div>').join("") + "</div>" +
+        (place ? "" : '<p class="hint">The group is full. When a place frees up you get a notification naming who is first.</p>');
+    } else {
+      html += '<p class="hint">Nobody is waiting. Add a student, or someone who has asked about the group but is not a student yet.</p>';
+    }
+    html += '<div class="row2">' +
+      (students.length ? '<div class="field"><label for="wlStudent">A student</label><select id="wlStudent">' +
+        students.map((st) => '<option value="' + esc(st.id) + '">' + esc(st.name) + "</option>").join("") + "</select></div>" +
+        '<div class="field"><label>&nbsp;</label><button type="button" class="btn small" data-wl="add-student">Add to waiting list</button></div>' : "") +
+      "</div>" +
+      '<div class="row2">' + field("wlName", "Or a new enquiry: name", "text", "", 'maxlength="80"') + field("wlContact", "Phone or email", "text", "", 'maxlength="120"') + "</div>" +
+      field("wlNote", "Note (optional)", "text", "", 'maxlength="200"') +
+      '<div class="btn-row"><button type="button" class="btn small" data-wl="add-enquiry">Add enquiry to waiting list</button></div>';
+    return html;
+  }
+
   // Who came to a group's lessons: per student, and the latest sessions.
   function attendanceHtml(a) {
     if (!a.sessions.held && !a.sessions.unmarked) return '<p class="hint">No lessons held in this period yet.</p>';
@@ -3134,9 +3170,10 @@ export async function renderTutor(root, user, boot) {
           candidates.map((s) => '<option value="' + s.id + '">' + esc(s.name) + "</option>").join("") + "</select></div>" +
           '<div class="field"><label>&nbsp;</label><button type="button" class="btn small primary" data-add-member' + (full ? " disabled" : "") + ">Add to group</button></div></div>"
         : '<p class="hint" data-owner-only>Every student is already in this group.</p>') +
-      (full ? '<p class="hint">This group is full (' + g.maxSize + " students at most).</p>" : "") +
+      (full ? '<p class="hint">This group is full (' + g.maxSize + " students at most)." + (owner ? " Put new students on the waiting list below." : "") + "</p>" : "") +
       (differ ? '<p class="hint">Students have different numbers of lessons left — that is normal after absences.</p>' : "") +
       '<p class="hint" style="margin-top:12px">Removing a student takes away their future group lessons only. The lessons they have left stay with them.</p>' +
+      (owner ? '<div class="section-title">Waiting list</div><div data-waitlist><p class="hint">Loading…</p></div>' : "") +
       '<div class="section-title">Attendance</div>' +
       '<div class="field" style="max-width:220px"><label for="attDays">Period</label><select id="attDays" data-att-days>' +
         '<option value="30">Last 30 days</option><option value="90" selected>Last 3 months</option><option value="0">Since the group started</option></select></div>' +
@@ -3161,6 +3198,72 @@ export async function renderTutor(root, user, boot) {
       }
     };
     showAttendance(90);
+
+    // Waiting list (owner): who waits, in order, and adding someone to it.
+    let waitlist = [];
+    const showWaitlist = async () => {
+      const box = modal.dialog.querySelector("[data-waitlist]");
+      if (!box) return;
+      try {
+        const r = await api("GET", "/api/groups/" + g.id + "/waitlist");
+        waitlist = r.waitlist || [];
+        box.innerHTML = waitlistHtml(waitlist, r.hasPlace, candidates.filter((c) => !waitlist.some((w) => w.studentId === c.id)));
+      } catch (err) {
+        box.innerHTML = '<p class="hint">' + esc(err.message) + "</p>";
+      }
+    };
+    if (owner) showWaitlist();
+    const reopen = async () => { await loadGroups(); modal.close(); openGroupDetails(g.id); };
+    modal.dialog.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-wl]");
+      if (!btn) return;
+      const act = btn.getAttribute("data-wl");
+      const id = btn.getAttribute("data-wl-id");
+      const entry = waitlist.find((w) => w.id === id);
+      try {
+        if (act === "add-student" || act === "add-enquiry") {
+          const body = act === "add-student"
+            ? { studentId: modal.form.querySelector("#wlStudent").value, note: modal.form.querySelector("#wlNote").value }
+            : { name: modal.form.querySelector("#wlName").value, contact: modal.form.querySelector("#wlContact").value, note: modal.form.querySelector("#wlNote").value };
+          btn.disabled = true;
+          await api("POST", "/api/groups/" + g.id + "/waitlist", body);
+          toast("Added to the waiting list");
+          await reopen();
+        } else if (act === "remove" && entry) {
+          if (!confirmAction("Take " + entry.name + " off the waiting list?")) return;
+          btn.disabled = true;
+          await api("POST", "/api/groups/" + g.id + "/waitlist/" + id + "/remove", {});
+          toast("Removed from the waiting list");
+          await reopen();
+        } else if (act === "join" && entry) {
+          if (entry.enquiry) {
+            // An enquiry becomes a student first (package and price), then joins.
+            modal.close();
+            openStudentForm(null, {
+              prefill: { name: entry.name, phone: /^[+\d][\d\s()-]{5,}$/.test(entry.contact) ? entry.contact : "", note: entry.note || "" },
+              onCreated: async (student) => {
+                try {
+                  await api("POST", "/api/groups/" + g.id + "/waitlist/" + id + "/add", { studentId: student.id });
+                  toast(student.name + " added and joined " + g.name);
+                } catch (err) {
+                  toast(student.name + " was added as a student, but not to the group: " + err.message, "error");
+                }
+                await loadGroups();
+                openGroupDetails(g.id);
+              }
+            });
+            return;
+          }
+          btn.disabled = true;
+          await api("POST", "/api/groups/" + g.id + "/waitlist/" + id + "/add", {});
+          toast(entry.name + " joined " + g.name);
+          await reopen();
+        }
+      } catch (err) {
+        toast(err.message, "error");
+        btn.disabled = false;
+      }
+    });
     modal.dialog.querySelector("[data-att-days]").addEventListener("change", (e) => showAttendance(e.target.value));
 
     modal.dialog.addEventListener("click", async (e) => {

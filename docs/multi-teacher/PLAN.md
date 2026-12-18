@@ -850,3 +850,14 @@ all records cancelled = cancelled session, still scheduled = not marked. Per stu
 told us, rate = there ÷ (there + missed); former members who have records are listed as "left". Per
 period: lessons held, average students per lesson, cancelled, not marked, and the last 8 sessions with
 who missed. Rates under 75% are highlighted (an arbitrary marker, not a rule).
+
+**Group waiting list (18 Dec 2026).** Decided: students and enquiries; the owner is told, nobody is
+added automatically. `groupWaitlist/{id}` (`groupId`, `orgId`, `studentId` or `name` + `contact`,
+`note`, `createdAt`), server-only (no client rules): enquiries carry contact details and group records
+are readable by teachers and students. Owner-only routes: `GET/POST /groups/:id/waitlist`,
+`/waitlist/:entryId/remove`, `/waitlist/:entryId/add` (full groups refused; an enquiry is first made a
+student through the normal New student form, prefilled, and its new id is sent). Adding a member
+directly also takes them off that group's list. A place opening (member removed, student deleted, max
+size raised) notifies the owners once per opening, naming who is first. The group card shows "N
+waiting" to the owner; deleting a group or a student removes their entries. Order is first come, first
+served; there is no reordering.

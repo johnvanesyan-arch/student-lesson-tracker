@@ -1885,7 +1885,10 @@ app.delete("/students/:id", wrap(async (req, res) => {
       updatedAt: TS.now()
     });
     await refreshGroupSnapshots(Object.assign({ id: doc.id }, g));
+    await noteWaitlistOpening(await getGroup(doc.id));
   }
+  const waits = await db.collection("groupWaitlist").where("studentId", "==", student.id).get();
+  for (const d of waits.docs) await d.ref.delete();
 
   if (student.user) {
     try {
@@ -3311,6 +3314,15 @@ app.get("/groups", wrap(async (req, res) => {
     }).filter(Boolean);
     return g;
   });
+  if (isOwner(me)) {
+    const waiting = {};
+    (await db.collection("groupWaitlist").get()).docs.forEach((d) => {
+      const w = d.data();
+      if (me.orgId && w.orgId && w.orgId !== me.orgId) return;
+      waiting[w.groupId] = (waiting[w.groupId] || 0) + 1;
+    });
+    groups.forEach((g) => { g.waiting = waiting[g.id] || 0; });
+  }
   groups.sort((a, b) => a.name.localeCompare(b.name));
   res.json({ groups: groups });
 }));
@@ -3401,6 +3413,7 @@ app.patch("/groups/:id", wrap(async (req, res) => {
       await notifyUser(student.user, { type: "group", title: "New video call link in " + group.name, body: "Open your group to join the lesson." });
     }
   }
+  await noteWaitlistOpening(group);
   res.json({ group: serializeGroup(await db.collection("groups").doc(group.id).get()) });
 }));
 
@@ -3413,7 +3426,8 @@ app.delete("/groups/:id", wrap(async (req, res) => {
   await dropFutureGroupLessons(group.id);
   await deleteGroupSkips(group.id);
   const posts = await db.collection("groupPosts").where("group", "==", group.id).get();
-  const ops = posts.docs.map((d) => (batch) => batch.delete(d.ref));
+  const waitlist = await db.collection("groupWaitlist").where("groupId", "==", group.id).get();
+  const ops = posts.docs.concat(waitlist.docs).map((d) => (batch) => batch.delete(d.ref));
   ops.push((batch) => batch.delete(db.collection("groups").doc(group.id)));
   await commitChunks(ops);
   await restampMany(Array.isArray(group.members) ? group.members : []);
@@ -3431,17 +3445,12 @@ app.delete("/groups/:id", wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-app.post("/groups/:id/members", wrap(async (req, res) => {
-  if (!(await requireTutor(req, res))) return;
-  const group = await getGroup(req.params.id);
-  if (!group) return res.status(404).json({ error: "Group not found." });
-  const student = await getStudent(cleanText(req.body.studentId, 60));
-  if (!student) return res.status(400).json({ error: "Choose a student." });
-
+// Shared by adding a member directly and from the waiting list: returns { status, body }.
+async function addGroupMember(group, student) {
   const members = Array.isArray(group.members) ? group.members : [];
-  if (members.indexOf(student.id) !== -1) return res.status(409).json({ error: student.name + " is already in this group." });
+  if (members.indexOf(student.id) !== -1) return { status: 409, body: { error: student.name + " is already in this group." } };
   if (group.maxSize && members.length >= group.maxSize) {
-    return res.status(409).json({ error: "This group is full (" + group.maxSize + " students at most)." });
+    return { status: 409, body: { error: "This group is full (" + group.maxSize + " students at most)." } };
   }
 
   await db.collection("groups").doc(group.id).update({ members: members.concat([student.id]), updatedAt: TS.now() });
@@ -3453,7 +3462,20 @@ app.post("/groups/:id/members", wrap(async (req, res) => {
   if (student.user) {
     await notifyUser(student.user, { type: "group", title: "You joined " + updated.name, body: "Your group lessons are now on your schedule." });
   }
-  res.json({ group: serializeGroup(await db.collection("groups").doc(updated.id).get()) });
+  // Someone added straight to the group no longer waits for it.
+  const waiting = await db.collection("groupWaitlist").where("groupId", "==", group.id).get();
+  for (const d of waiting.docs) if (d.data().studentId === student.id) await d.ref.delete();
+  return { status: 200, body: { group: serializeGroup(await db.collection("groups").doc(updated.id).get()) } };
+}
+
+app.post("/groups/:id/members", wrap(async (req, res) => {
+  if (!(await requireTutor(req, res))) return;
+  const group = await getGroup(req.params.id);
+  if (!group) return res.status(404).json({ error: "Group not found." });
+  const student = await getStudent(cleanText(req.body.studentId, 60));
+  if (!student) return res.status(400).json({ error: "Choose a student." });
+  const r = await addGroupMember(group, student);
+  res.status(r.status).json(r.body);
 }));
 
 // Leaving a group removes future group lessons only; the lessons the student has left stay.
@@ -3479,7 +3501,111 @@ app.delete("/groups/:id/members/:studentId", wrap(async (req, res) => {
       body: "Your lessons are kept. Your tutor will tell you what is next."
     });
   }
+  await noteWaitlistOpening(updated);
   res.json({ group: serializeGroup(await db.collection("groups").doc(updated.id).get()), removed: removed });
+}));
+
+// Waiting list for a group (owner only; groupWaitlist has no client rules). An entry is an
+// existing student, or an enquiry (a name and how to reach them) who is not a student yet.
+// When a place opens the owner is told who is first; nobody is added automatically.
+async function waitlistOf(groupId) {
+  const snap = await db.collection("groupWaitlist").where("groupId", "==", groupId).get();
+  return snap.docs.map((d) => Object.assign({ id: d.id }, d.data())).sort((a, b) => toDate(a.createdAt) - toDate(b.createdAt));
+}
+
+async function ownerGroup(req, res) {
+  const me = await requireTutor(req, res);
+  if (!me) return null;
+  const group = await getGroup(req.params.id);
+  if (!group || (me.orgId && group.orgId && group.orgId !== me.orgId)) {
+    res.status(404).json({ error: "Group not found." });
+    return null;
+  }
+  return { me: me, group: group };
+}
+
+function hasPlace(group) {
+  const n = Array.isArray(group.members) ? group.members.length : 0;
+  return !group.maxSize || n < group.maxSize;
+}
+
+async function noteWaitlistOpening(group) {
+  if (!group || !hasPlace(group) || group.archived) return;
+  const list = await waitlistOf(group.id);
+  if (!list.length) return;
+  const first = list[0];
+  let name = first.name || "";
+  if (first.studentId) {
+    const st = await getStudent(first.studentId);
+    name = st ? st.name : name || "a student";
+  }
+  const members = Array.isArray(group.members) ? group.members.length : 0;
+  await notifyOwners({ type: "group", title: "A place is free in " + group.name,
+    body: "First on the waiting list: " + name + (list.length > 1 ? " (" + list.length + " waiting)" : "") + ". Open the group to add them.",
+    dedupeKey: "waitlist-open:" + group.id + ":" + members + ":" + first.id }, group.orgId);
+}
+
+app.get("/groups/:id/waitlist", wrap(async (req, res) => {
+  const ctx = await ownerGroup(req, res);
+  if (!ctx) return;
+  const list = await waitlistOf(ctx.group.id);
+  const out = [];
+  for (const w of list) {
+    const st = w.studentId ? await getStudent(w.studentId) : null;
+    out.push({ id: w.id, studentId: w.studentId || "", name: st ? st.name : w.name || "", enquiry: !w.studentId,
+      contact: w.contact || "", note: w.note || "", since: toDate(w.createdAt).toISOString() });
+  }
+  res.json({ waitlist: out, hasPlace: hasPlace(ctx.group) });
+}));
+
+app.post("/groups/:id/waitlist", wrap(async (req, res) => {
+  const ctx = await ownerGroup(req, res);
+  if (!ctx) return;
+  const { me, group } = ctx;
+  const list = await waitlistOf(group.id);
+  if (list.length >= 50) return res.status(400).json({ error: "The waiting list is long enough (50)." });
+  const entry = { groupId: group.id, orgId: group.orgId || me.orgId || "", note: cleanText(req.body.note, 200), createdAt: TS.now(), createdBy: me.uid };
+  if (req.body.studentId) {
+    const st = await getStudent(cleanText(req.body.studentId, 60));
+    if (!st || (me.orgId && st.orgId && st.orgId !== me.orgId)) return res.status(400).json({ error: "Choose a student." });
+    if ((group.members || []).indexOf(st.id) !== -1) return res.status(409).json({ error: st.name + " is already in this group." });
+    if (list.some((w) => w.studentId === st.id)) return res.status(409).json({ error: st.name + " is already waiting." });
+    entry.studentId = st.id;
+  } else {
+    entry.name = cleanText(req.body.name, 80);
+    if (!entry.name) return res.status(400).json({ error: "Enter a name." });
+    entry.contact = cleanText(req.body.contact, 120);
+  }
+  const ref = await db.collection("groupWaitlist").add(entry);
+  res.status(201).json({ ok: true, id: ref.id });
+}));
+
+app.post("/groups/:id/waitlist/:entryId/remove", wrap(async (req, res) => {
+  const ctx = await ownerGroup(req, res);
+  if (!ctx) return;
+  const ref = db.collection("groupWaitlist").doc(cleanText(req.params.entryId, 60) || "-");
+  const snap = await ref.get();
+  if (!snap.exists || snap.data().groupId !== ctx.group.id) return res.status(404).json({ error: "Not on the waiting list." });
+  await ref.delete();
+  res.json({ ok: true });
+}));
+
+// Adds the person to the group. An enquiry must first be made a student (the owner's New student
+// form, which sets the package); its new id comes as studentId.
+app.post("/groups/:id/waitlist/:entryId/add", wrap(async (req, res) => {
+  const ctx = await ownerGroup(req, res);
+  if (!ctx) return;
+  const ref = db.collection("groupWaitlist").doc(cleanText(req.params.entryId, 60) || "-");
+  const snap = await ref.get();
+  if (!snap.exists || snap.data().groupId !== ctx.group.id) return res.status(404).json({ error: "Not on the waiting list." });
+  const w = snap.data();
+  const student = await getStudent(w.studentId || cleanText(req.body.studentId, 60) || "-");
+  if (!student || (ctx.me.orgId && student.orgId && student.orgId !== ctx.me.orgId)) {
+    return res.status(400).json({ error: w.studentId ? "That student no longer exists." : "Add them as a student first." });
+  }
+  const r = await addGroupMember(ctx.group, student);
+  if (r.status === 200) await ref.delete().catch(() => null);
+  res.status(r.status).json(r.body);
 }));
 
 // The same package for everyone in the group, each with their own payment row.

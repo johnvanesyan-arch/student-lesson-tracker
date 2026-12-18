@@ -1310,3 +1310,59 @@ test("group attendance: per student and per session, by period; owner and the gr
   assert.equal((await call("tX", "GET", "/groups/g/attendance")).status, 404);
   assert.equal((await call("u1", "GET", "/groups/g/attendance")).status, 403);
 });
+
+/* ---------- group waiting list ---------- */
+
+test("waiting list: owner only; students and enquiries; a freed place tells the owner who is first; adding takes them off", async () => {
+  await db.doc("groups/g").update({ maxSize: 1, members: ["sA"] });
+  // Teachers and students cannot see or change it.
+  assert.equal((await call("tB", "GET", "/groups/g/waitlist")).status, 403);
+  assert.equal((await call("tB", "POST", "/groups/g/waitlist", { name: "x" })).status, 403);
+
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist", { studentId: "sA" })).status, 409); // already a member
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist", { name: "" })).status, 400);
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist", { studentId: "sB", note: "evenings" })).status, 201);
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist", { studentId: "sB" })).status, 409); // already waiting
+  const enq = await call("owner", "POST", "/groups/g/waitlist", { name: "Dana", contact: "+971 50 999", note: "asked by phone" });
+  assert.equal(enq.status, 201);
+
+  let w = (await call("owner", "GET", "/groups/g/waitlist")).body;
+  assert.equal(w.hasPlace, false);
+  assert.deepEqual(w.waitlist.map((x) => [x.name, x.enquiry]), [["sB", false], ["Dana", true]]);
+  assert.equal((await call("owner", "GET", "/groups")).body.groups.find((g) => g.id === "g").waiting, 2);
+  assert.equal((await call("tB", "GET", "/groups")).body.groups.find((g) => g.id === "g").waiting, undefined);
+  // The group is full: adding from the list is refused.
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist/" + w.waitlist[0].id + "/add", {})).status, 409);
+
+  // A place frees up: the owner is told who is first, once.
+  assert.equal((await call("owner", "DELETE", "/groups/g/members/sA")).status, 200);
+  const notes = async () => (await db.collection("notifications").where("user", "==", "owner").where("type", "==", "group").get()).docs.map((d) => d.data());
+  const n = await notes();
+  assert.equal(n.length, 1);
+  assert.equal(n[0].title, "A place is free in G");
+  assert.match(n[0].body, /First on the waiting list: sB \(2 waiting\)/);
+
+  // Nobody joined automatically; the owner adds sB from the list.
+  assert.deepEqual((await get("groups/g")).members, []);
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist/" + w.waitlist[0].id + "/add", {})).status, 200);
+  assert.deepEqual((await get("groups/g")).members, ["sB"]);
+  w = (await call("owner", "GET", "/groups/g/waitlist")).body;
+  assert.deepEqual(w.waitlist.map((x) => x.name), ["Dana"]);
+
+  // The enquiry must become a student first.
+  await db.doc("groups/g").update({ maxSize: 2 });
+  const dana = w.waitlist[0].id;
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist/" + dana + "/add", {})).status, 400);
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist/" + dana + "/add", { studentId: "sO" })).status, 200);
+  assert.deepEqual((await get("groups/g")).members, ["sB", "sO"]);
+  assert.equal((await call("owner", "GET", "/groups/g/waitlist")).body.waitlist.length, 0);
+
+  // Raising the size with people waiting also tells the owner.
+  await call("owner", "POST", "/groups/g/waitlist", { name: "Eli" });
+  assert.equal((await call("owner", "PATCH", "/groups/g", { maxSize: 3 })).status, 200);
+  assert.ok((await notes()).some((x) => /Eli/.test(x.body)));
+  // Removing someone from the list.
+  const eli = (await call("owner", "GET", "/groups/g/waitlist")).body.waitlist[0].id;
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist/" + eli + "/remove", {})).status, 200);
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist/" + eli + "/remove", {})).status, 404);
+});
