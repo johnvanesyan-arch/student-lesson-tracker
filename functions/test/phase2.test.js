@@ -1073,3 +1073,87 @@ test("payouts: owner records a month as paid; teacher sees only their own; diffe
   await db.doc("payouts/tA_" + month).update({ orgId: "org2" });
   assert.equal((await call("owner", "POST", "/pay/unpaid", { uid: "tA", month: month })).status, 404);
 });
+
+/* ---------- time off ---------- */
+
+const dayIso = (daysFromNow) => new Date(Date.now() + daysFromNow * 86400000).toISOString().slice(0, 10);
+
+test("time off: teacher asks, owner sees lessons and ranked cover, approves, sets cover for exactly those days", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  // Bad requests change nothing.
+  assert.equal((await call("tB", "POST", "/time-off", { firstDay: dayIso(3), lastDay: dayIso(1) })).status, 400);
+  assert.equal((await call("tB", "POST", "/time-off", { firstDay: dayIso(-5), lastDay: dayIso(-2) })).status, 400);
+  assert.equal((await call("tB", "POST", "/time-off", { firstDay: dayIso(1), lastDay: dayIso(95) })).status, 400);
+  assert.equal((await call("tB", "POST", "/time-off", { firstDay: "2027-02-30" })).status, 400);
+  assert.equal((await call("u1", "POST", "/time-off", { firstDay: dayIso(1) })).status, 403);
+
+  // tB is away today to in 3 days: the group lesson (+24 h) and sB's lesson (+30 h) are theirs.
+  const r = await call("tB", "POST", "/time-off", { firstDay: dayIso(0), lastDay: dayIso(3), note: "family", uid: "tA" });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.status, "pending");
+  const id = r.body.id;
+  assert.equal((await get("timeOff/" + id)).uid, "tB"); // a teacher cannot ask for someone else
+  assert.deepEqual(await recipients("timeoff"), ["owner"]);
+  assert.equal((await call("tB", "POST", "/time-off", { firstDay: dayIso(2), lastDay: dayIso(4) })).status, 400); // overlaps
+
+  // Others cannot see or answer it.
+  assert.deepEqual((await call("tA", "GET", "/time-off")).body.items, []);
+  assert.equal((await call("tA", "POST", "/time-off/" + id + "/decide", { approve: true })).status, 403);
+  assert.equal((await call("tA", "POST", "/time-off/" + id + "/cancel")).status, 404);
+
+  const o = await call("owner", "GET", "/time-off");
+  const item = o.body.items.find((x) => x.id === id);
+  assert.deepEqual([item.lessons, item.uncovered], [2, 2]);
+  assert.deepEqual(item.uncoveredLessons.map((l) => l.id).sort(), ["lA_group", "lB"]);
+  // tA is free at those times; the owner teaches sO at the same moment as lB.
+  assert.deepEqual(item.suggestions.map((x) => [x.uid, x.clashes]), [["tA", 0], ["owner", 1]]);
+  assert.equal(item.suggestions.some((x) => x.uid === "tX"), false);
+  const t = await call("tB", "GET", "/time-off");
+  assert.equal(t.body.items[0].suggestions, undefined);
+
+  // Cover only once approved.
+  assert.equal((await call("owner", "POST", "/time-off/" + id + "/cover", { by: "tA" })).status, 400);
+  assert.equal((await call("owner", "POST", "/time-off/" + id + "/decide", { approve: true })).status, 200);
+  assert.equal((await call("owner", "POST", "/time-off/" + id + "/decide", { approve: false })).status, 400);
+  assert.equal((await db.collection("notifications").where("user", "==", "tB").where("type", "==", "timeoff").get()).size, 1);
+  assert.equal((await call("tB", "POST", "/time-off/" + id + "/cancel")).status, 400); // approved: owner only
+
+  const c = await call("owner", "POST", "/time-off/" + id + "/cover", { by: "tA" });
+  assert.equal(c.status, 200, JSON.stringify(c.body));
+  const sB = await get("students/sB");
+  assert.equal(sB.cover[0].uid, "tA");
+  assert.equal(sB.cover[0].for, "tB");
+  const stored = await get("timeOff/" + id);
+  assert.equal(sB.cover[0].until.toMillis(), stored.until.toMillis());
+  assert.equal(new Date(stored.until.toMillis()).toISOString(), dayIso(4) + "T00:00:00.000Z");
+  assert.equal((await get("groups/g")).cover[0].uid, "tA");
+  assert.ok((await get("students/sB")).teacherIds.includes("tA"));
+  const after = (await call("owner", "GET", "/time-off")).body.items.find((x) => x.id === id);
+  assert.deepEqual([after.lessons, after.uncovered, after.coverBy], [2, 0, "tA"]);
+
+  // Owner cancels: the teacher is told; the cover stays until the owner ends it.
+  assert.equal((await call("owner", "POST", "/time-off/" + id + "/cancel")).status, 200);
+  assert.equal((await get("timeOff/" + id)).status, "cancelled");
+  assert.equal((await get("students/sB")).cover.length, 1);
+  assert.equal((await call("owner", "GET", "/time-off")).body.items.length, 0);
+});
+
+test("time off: owner adds it (approved at once), only for this school; uncovered lessons warn the owner once", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  assert.equal((await call("owner", "POST", "/time-off", { uid: "tX", firstDay: dayIso(1) })).status, 404);
+  const r = await call("owner", "POST", "/time-off", { uid: "tA", firstDay: dayIso(0), lastDay: dayIso(2) });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.status, "approved");
+  assert.deepEqual(await recipients("timeoff"), ["tA"]);
+  // tA's own lesson (+48 h) has nobody covering: one warning, however often the scheduler runs.
+  await call("owner", "POST", "/scheduler/run");
+  await call("owner", "POST", "/scheduler/run");
+  const warn = (await db.collection("notifications").where("user", "==", "owner").where("type", "==", "timeoff").get()).docs.map((d) => d.data().title);
+  assert.deepEqual(warn, ["1 lesson not covered during tA's time off"]);
+
+  // A teacher withdraws their own pending request; the owner is told.
+  const p = await call("tB", "POST", "/time-off", { firstDay: dayIso(10) });
+  assert.equal((await call("tB", "POST", "/time-off/" + p.body.id + "/cancel")).status, 200);
+  assert.equal((await get("timeOff/" + p.body.id)).status, "withdrawn");
+  assert.equal((await call("tB", "GET", "/time-off")).body.items.length, 0);
+});

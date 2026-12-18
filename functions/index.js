@@ -1097,6 +1097,7 @@ async function runHourly(timeZone) {
     await generateForStudent(s, timeZone);
   }
   await sendCoverStarts(coverStarts, timeZone);
+  try { await warnUncoveredTimeOff(); } catch (e) { console.error("time off warning failed", e); }
   await packageAlerts(students);
 }
 
@@ -2339,22 +2340,18 @@ function coversSpan(entry, from, until) {
 // Cover for all of one teacher's own students at once (a teacher away for a while), or end it.
 // Body: { by, until } or { by, end: true }. Covers the students whose own teachers include :uid
 // and the groups whose teachers include :uid.
-app.post("/tutors/:uid/cover", wrap(async (req, res) => {
-  const me = await requireTutor(req, res);
-  if (!me) return;
-  const absent = req.params.uid;
-  const by = cleanText(req.body.by, 128);
-  const end = req.body.end === true;
-  if (!by) return res.status(400).json({ error: "Choose who covers." });
-  if (by === absent) return res.status(400).json({ error: "Choose someone else to cover." });
-  const until = end ? null : toDate(req.body.until);
+// Shared by the cover-all route and time off: returns { status, body }.
+async function coverAll(me, absent, by, untilValue, fromValue, end) {
+  if (!by) return { status: 400, body: { error: "Choose who covers." } };
+  if (by === absent) return { status: 400, body: { error: "Choose someone else to cover." } };
+  const until = end ? null : toDate(untilValue);
   const now = Date.now();
-  const from = end ? null : coverFrom(req.body.from, now);
+  const from = end ? null : coverFrom(fromValue, now);
   if (!end) {
     const problem = coverEntryError({ teachers: [], name: "" }, by, until, now, from);
-    if (problem) return res.status(400).json({ error: problem });
+    if (problem) return { status: 400, body: { error: problem } };
   }
-  if (!(await validStaffIds([by], me.orgId)).length) return res.status(400).json({ error: "Cover must be a staff account of this school." });
+  if (!(await validStaffIds([by], me.orgId)).length) return { status: 400, body: { error: "Cover must be a staff account of this school." } };
 
   // Adding: the absent teacher's own non-archived students and groups. Ending: those, archived
   // ones too, and anything still carrying cover made for this absence (`for`), even where the
@@ -2420,8 +2417,244 @@ app.post("/tutors/:uid/cover", wrap(async (req, res) => {
       : { type: "schedule", title: "You are covering " + parts.join(" and "),
           body: coverWhen(from, until, timeZone) + ": " + names + "." });
   }
-  res.json({ changed: changed, groups: changedGroups, skipped: skipped });
+  return { status: 200, body: { changed: changed, groups: changedGroups, skipped: skipped } };
+}
+
+app.post("/tutors/:uid/cover", wrap(async (req, res) => {
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const r = await coverAll(me, req.params.uid, cleanText(req.body.by, 128), req.body.until, req.body.from, req.body.end === true);
+  res.status(r.status).json(r.body);
 }));
+
+/* time off (docs/multi-teacher/PLAN.md, "Teacher time off") */
+
+// A teacher asks for days off (pending); the owner approves or declines. The owner can also add
+// time off for anyone, approved at once. Approved time off lists the lessons it touches, warns
+// about those nobody covers, and ranks who could cover them; setting cover uses cover-all for
+// exactly those dates. Nothing is cancelled or moved automatically.
+const TIME_OFF_MAX_DAYS = 90;
+const TIME_OFF_AHEAD_DAYS = 365;
+const DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function dayStart(day, tz) {
+  const m = DAY_RE.exec(String(day || ""));
+  if (!m) return null;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  if (d.getUTCFullYear() !== Number(m[1]) || d.getUTCMonth() !== Number(m[2]) - 1 || d.getUTCDate() !== Number(m[3])) return null;
+  return zonedDate(Number(m[1]), Number(m[2]), Number(m[3]), 0, 0, tz);
+}
+
+function nextDay(day) {
+  const m = DAY_RE.exec(day);
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + 1));
+  return d.toISOString().slice(0, 10);
+}
+
+function timeOffDays(t) {
+  return t.firstDay === t.lastDay ? t.firstDay : t.firstDay + " to " + t.lastDay;
+}
+
+const msOf = (v) => { const d = toDate(v); return d ? d.getTime() : 0; };
+
+// Cover on a student or group that is running at a given moment, from someone other than `absent`.
+function coveredAt(x, absent, at) {
+  return (Array.isArray(x && x.cover) ? x.cover : []).some((c) => c && c.uid && c.uid !== absent && msOf(c.until) > at && !(msOf(c.from) > at));
+}
+
+// The scheduled lessons in the time off that the absent teacher teaches (their own students' and
+// their groups'), each marked covered or not, and every staff member ranked as cover.
+async function timeOffImpact(t, staff, others) {
+  const from = toDate(t.from);
+  const until = toDate(t.until);
+  const snap = await db.collection("lessons").where("start", ">=", TS.fromDate(from)).where("start", "<", TS.fromDate(until)).get();
+  const all = snap.docs.map((d) => Object.assign({ id: d.id }, d.data()))
+    .filter((l) => l.status === "scheduled" && (!t.orgId || !l.orgId || l.orgId === t.orgId));
+  const map = await studentsMap();
+  const groups = {};
+  const lessons = [];
+  for (const l of all) {
+    let owner = null;
+    if (l.group) {
+      if (groups[l.group] === undefined) groups[l.group] = await getGroup(l.group);
+      owner = groups[l.group];
+    } else owner = map[l.student];
+    if (!owner || !listHas(owner.teachers, t.uid)) continue;
+    const at = msOf(l.start);
+    const shared = !l.group && owner.teachers.some((u) => u && u !== t.uid);
+    lessons.push({ id: l.id, start: at, end: at + (Number(l.duration) || 60) * 60000, group: l.group || "",
+      name: l.group ? (owner.name || l.groupName || "Group") : (owner.name || "Student"),
+      covered: coveredAt(owner, t.uid, at) || shared });
+  }
+  // Who could cover: everyone else on the staff, by clashes with these lessons, then by how busy
+  // they are in the period. Anyone away at the same time goes last.
+  const busy = (uid, isOwnerUid) => all.filter((l) => (Array.isArray(l.teacherIds) && l.teacherIds.length ? listHas(l.teacherIds, uid) : isOwnerUid));
+  const suggestions = staff.filter((u) => u.uid !== t.uid).map((u) => {
+    const theirs = busy(u.uid, u.role === "tutor").filter((l) => !lessons.some((x) => x.id === l.id));
+    const clashes = lessons.filter((x) => theirs.some((l) => msOf(l.start) < x.end && x.start < msOf(l.start) + (Number(l.duration) || 60) * 60000)).length;
+    const away = others.some((o) => o.uid === u.uid && o.status === "approved" && msOf(o.from) < msOf(t.until) && msOf(t.from) < msOf(o.until));
+    return { uid: u.uid, name: u.name || u.email || "", role: u.role, clashes: clashes, load: theirs.length, away: away };
+  }).sort((a, b) => (a.away - b.away) || (a.clashes - b.clashes) || (a.load - b.load) || a.name.localeCompare(b.name));
+  return { lessons: lessons, suggestions: suggestions };
+}
+
+async function orgStaff(orgId) {
+  const snap = await db.collection("users").where("role", "in", ["tutor", "teacher"]).get();
+  return snap.docs.map((d) => Object.assign({ uid: d.id }, d.data())).filter((u) => !orgId || !u.orgId || u.orgId === orgId);
+}
+
+function serializeTimeOff(t, names) {
+  return { id: t.id, uid: t.uid, name: names[t.uid] || "", firstDay: t.firstDay, lastDay: t.lastDay, note: t.note || "",
+    status: t.status, from: toDate(t.from).toISOString(), until: toDate(t.until).toISOString(),
+    coverBy: t.coverBy || "", coverName: t.coverBy ? names[t.coverBy] || "" : "", createdAt: t.createdAt ? toDate(t.createdAt).toISOString() : null };
+}
+
+async function getTimeOff(me, id, res) {
+  if (!id || id.indexOf("/") !== -1) { res.status(404).json({ error: "Not found." }); return null; }
+  const snap = await db.collection("timeOff").doc(id).get();
+  const t = snap.exists ? Object.assign({ id: snap.id }, snap.data()) : null;
+  if (!t || (me.orgId && t.orgId && t.orgId !== me.orgId) || (!isOwner(me) && t.uid !== me.uid)) {
+    res.status(404).json({ error: "Not found." });
+    return null;
+  }
+  return t;
+}
+
+app.post("/time-off", wrap(async (req, res) => {
+  const me = await requireStaff(req, res);
+  if (!me) return;
+  const owner = isOwner(me);
+  const uid = owner && req.body.uid ? cleanText(req.body.uid, 128) : me.uid;
+  if (uid !== me.uid && !(await validStaffIds([uid], me.orgId)).length) return res.status(404).json({ error: "Choose a teacher of this school." });
+  const tz = await appTimezone();
+  const firstDay = String(req.body.firstDay || "");
+  const lastDay = String(req.body.lastDay || firstDay);
+  const from = dayStart(firstDay, tz);
+  const lastStart = dayStart(lastDay, tz);
+  if (!from || !lastStart) return res.status(400).json({ error: "Choose the first and last day." });
+  if (lastStart < from) return res.status(400).json({ error: "The last day cannot be before the first day." });
+  const until = dayStart(nextDay(lastDay), tz);
+  const now = Date.now();
+  if (until.getTime() <= now) return res.status(400).json({ error: "Those days have already passed." });
+  if (from.getTime() > now + TIME_OFF_AHEAD_DAYS * 86400000) return res.status(400).json({ error: "Time off can be asked for up to a year ahead." });
+  if (until.getTime() - from.getTime() > TIME_OFF_MAX_DAYS * 86400000 + 3600000) {
+    return res.status(400).json({ error: "Time off can be at most " + TIME_OFF_MAX_DAYS + " days at once." });
+  }
+  const mine = await db.collection("timeOff").where("uid", "==", uid).get();
+  const clash = mine.docs.map((d) => d.data()).find((o) => (o.status === "pending" || o.status === "approved") && msOf(o.from) < until.getTime() && from.getTime() < msOf(o.until));
+  if (clash) return res.status(400).json({ error: "There is already time off for " + timeOffDays(clash) + " that overlaps these days." });
+
+  const status = owner ? "approved" : "pending";
+  const doc = { uid: uid, orgId: me.orgId || "", firstDay: firstDay, lastDay: lastDay, from: TS.fromDate(from), until: TS.fromDate(until),
+    note: cleanText(req.body.note, 200), status: status, createdAt: TS.now(), createdBy: me.uid, coverBy: "" };
+  const ref = await db.collection("timeOff").add(doc);
+  if (!owner) {
+    const impact = await timeOffImpact(Object.assign({ id: ref.id }, doc), [], []);
+    const n = impact.lessons.length;
+    await notifyOwners({ type: "timeoff", title: (me.name || "A teacher") + " asked for time off",
+      body: timeOffDays(doc) + " · " + n + (n === 1 ? " lesson" : " lessons") + (doc.note ? " · " + doc.note : ""),
+      dedupeKey: "timeoff:" + ref.id }, me.orgId);
+  } else if (uid !== me.uid) {
+    await notifyUser(uid, { type: "timeoff", title: "Time off added: " + timeOffDays(doc), body: doc.note || "", dedupeKey: "timeoff-added:" + ref.id });
+  }
+  res.json({ ok: true, id: ref.id, status: status });
+}));
+
+// The owner: every current and coming time off of the school, with the lessons it touches and
+// cover suggestions. A teacher: their own, with how many lessons and who covers.
+app.get("/time-off", wrap(async (req, res) => {
+  const me = await requireStaff(req, res);
+  if (!me) return;
+  const owner = isOwner(me);
+  const staff = await orgStaff(me.orgId);
+  const names = {};
+  staff.forEach((u) => { names[u.uid] = u.name || u.email || ""; });
+  const snap = owner ? await db.collection("timeOff").get() : await db.collection("timeOff").where("uid", "==", me.uid).get();
+  const recent = Date.now() - 7 * 86400000;
+  const all = snap.docs.map((d) => Object.assign({ id: d.id }, d.data()))
+    .filter((t) => (!me.orgId || !t.orgId || t.orgId === me.orgId) && msOf(t.until) > recent);
+  const shown = all.filter((t) => (owner ? t.status === "pending" || t.status === "approved" : t.status !== "withdrawn"))
+    .sort((a, b) => msOf(a.from) - msOf(b.from));
+  const items = [];
+  for (const t of shown) {
+    const out = serializeTimeOff(t, names);
+    if (t.status === "pending" || t.status === "approved") {
+      const impact = await timeOffImpact(t, owner ? staff : [], all);
+      out.lessons = impact.lessons.length;
+      out.uncovered = impact.lessons.filter((l) => !l.covered).length;
+      if (owner) {
+        out.uncoveredLessons = impact.lessons.filter((l) => !l.covered).slice(0, 20)
+          .map((l) => ({ id: l.id, name: l.name, group: !!l.group, start: new Date(l.start).toISOString() }));
+        out.suggestions = impact.suggestions;
+      }
+    }
+    items.push(out);
+  }
+  res.json({ items: items });
+}));
+
+app.post("/time-off/:id/decide", wrap(async (req, res) => {
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const t = await getTimeOff(me, req.params.id, res);
+  if (!t) return;
+  if (t.status !== "pending") return res.status(400).json({ error: "This time off was already answered." });
+  const approve = req.body.approve === true;
+  await db.collection("timeOff").doc(t.id).update({ status: approve ? "approved" : "declined", decidedAt: TS.now(), decidedBy: me.uid });
+  await notifyUser(t.uid, { type: "timeoff", title: "Time off " + (approve ? "approved" : "declined") + ": " + timeOffDays(t),
+    body: approve ? "The owner will arrange cover for your lessons." : "Talk to the owner if you still need these days.", dedupeKey: "timeoff-decided:" + t.id });
+  res.json({ ok: true });
+}));
+
+// A teacher withdraws their own request while it is pending; the owner can cancel any time off.
+// Cover already set stays until the owner ends it.
+app.post("/time-off/:id/cancel", wrap(async (req, res) => {
+  const me = await requireStaff(req, res);
+  if (!me) return;
+  const t = await getTimeOff(me, req.params.id, res);
+  if (!t) return;
+  const owner = isOwner(me);
+  if (!owner && t.status !== "pending") return res.status(400).json({ error: "Approved time off can only be changed by the owner." });
+  if (t.status !== "pending" && t.status !== "approved") return res.status(400).json({ error: "This time off is already closed." });
+  await db.collection("timeOff").doc(t.id).update({ status: owner ? "cancelled" : "withdrawn", decidedAt: TS.now(), decidedBy: me.uid });
+  if (owner && t.uid !== me.uid) {
+    await notifyUser(t.uid, { type: "timeoff", title: "Time off cancelled: " + timeOffDays(t), body: "", dedupeKey: "timeoff-cancelled:" + t.id });
+  } else if (!owner) {
+    await notifyOwners({ type: "timeoff", title: (me.name || "A teacher") + " withdrew a time off request", body: timeOffDays(t), dedupeKey: "timeoff-withdrawn:" + t.id }, me.orgId);
+  }
+  res.json({ ok: true, coverBy: t.coverBy || "" });
+}));
+
+// Cover for the whole time off: cover-all from the first day to the end of the last day.
+app.post("/time-off/:id/cover", wrap(async (req, res) => {
+  const me = await requireTutor(req, res);
+  if (!me) return;
+  const t = await getTimeOff(me, req.params.id, res);
+  if (!t) return;
+  if (t.status !== "approved") return res.status(400).json({ error: "Approve the time off first." });
+  const by = cleanText(req.body.by, 128);
+  const r = await coverAll(me, t.uid, by, toDate(t.until).toISOString(), toDate(t.from).toISOString(), false);
+  if (r.status === 200) await db.collection("timeOff").doc(t.id).update({ coverBy: by, updatedAt: TS.now() });
+  res.status(r.status).json(r.body);
+}));
+
+// Hourly: approved time off starting within two days that still has lessons nobody covers
+// warns the owners once.
+async function warnUncoveredTimeOff() {
+  const now = Date.now();
+  const snap = await db.collection("timeOff").where("status", "==", "approved").get();
+  for (const d of snap.docs) {
+    const t = Object.assign({ id: d.id }, d.data());
+    if (msOf(t.from) > now + 2 * 86400000 || msOf(t.until) <= now) continue;
+    const impact = await timeOffImpact(t, [], []);
+    const n = impact.lessons.filter((l) => !l.covered).length;
+    if (!n) continue;
+    const who = await db.collection("users").doc(t.uid).get();
+    const name = who.exists ? who.data().name || "A teacher" : "A teacher";
+    await notifyOwners({ type: "timeoff", title: n + (n === 1 ? " lesson" : " lessons") + " not covered during " + name + "'s time off",
+      body: timeOffDays(t) + ". Set cover in the Inbox.", dedupeKey: "timeoff-uncovered:" + t.id }, t.orgId);
+  }
+}
 
 app.post("/students/:id/link", wrap(async (req, res) => {
   const me = await requireStaff(req, res);

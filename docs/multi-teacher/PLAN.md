@@ -799,3 +799,20 @@ teacher; `POST /pay/unpaid` removes it; both owner only and org-checked. `GET /p
 each row (a teacher gets only their own). The month is not locked: lessons marked afterwards change the
 amount, and the screen shows "Paid X · Y more due". "Download pay" (owner: everyone; teacher: "Download
 my pay") gives one CSV row per paid lesson, then each teacher's total and the recorded payment.
+
+**Teacher time off (18 Dec 2026).** Decided: teacher asks, owner approves; one substitute suggested, ranked;
+nothing is cancelled automatically. `timeOff/{id}` (`uid`, `orgId`, `firstDay`/`lastDay` as school-time
+days, `from`/`until` = start of the first day to start of the day after the last, `note`, `status` pending
+/ approved / declined / withdrawn / cancelled, `coverBy`). Server-only collection (no client rules).
+Routes: `POST /time-off` (teacher: for themself, pending, owners notified with the lesson count; owner:
+for any staff of the school, approved, that person notified; up to a year ahead, at most 90 days, no
+overlap with their own pending/approved time off), `GET /time-off` (owner: all current and coming, with
+the affected lessons, how many are uncovered, and suggestions; teacher: their own, no suggestions),
+`POST /time-off/:id/decide`, `/cancel` (teacher withdraws while pending; owner cancels any; cover already
+set stays), `/cover` (approved only; runs cover-all, now the shared `coverAll()`, for exactly
+from–until). Affected lessons = scheduled lessons in the period of the teacher's own students and groups;
+covered = cover running at the lesson's start from someone else, or the student has another own
+teacher. Ranking: not away at the same time, then fewest clashes with those lessons, then fewest own
+lessons in the period. Hourly: approved time off starting within 2 days with uncovered lessons warns
+the owners once. Limit: a student or group holds one cover entry per substitute, so time-off cover by
+someone already covering a different period replaces that entry (existing cover-all behaviour).

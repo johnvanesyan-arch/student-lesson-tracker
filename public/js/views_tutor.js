@@ -28,7 +28,7 @@ function readStudentView() {
 // and dialog, and their clicks are ignored. The server refuses them in any case.
 const OWNER_ACTS = ["add-student", "edit-student", "package", "adjust", "archive-student", "restore-student",
   "delete-lesson", "skip-date", "restore-date", "toggle-paid", "pay-all", "record-payment", "edit-payment", "export",
-  "add-group", "group-edit", "group-package", "group-delete", "archive-group", "restore-group", "settings", "pay-assign", "pay-mark", "pay-unmark"];
+  "add-group", "group-edit", "group-package", "group-delete", "archive-group", "restore-group", "settings", "pay-assign", "pay-mark", "pay-unmark", "timeoff-approve", "timeoff-decline", "timeoff-cancel", "timeoff-cover"];
 const OWNER_ONLY = OWNER_ACTS.map((a) => '[data-act="' + a + '"]')
   .concat(["[data-owner-only]", "[data-delete]", "[data-reset-password]", "[data-invite]", "[data-pay-box]",
     "[data-add-member]", "[data-remove-member]", "[data-delete-group]", "[data-save-call]"]).join(",");
@@ -176,7 +176,7 @@ export async function renderTutor(root, user, boot) {
     weekStart: mondayOf(new Date()), weekLessons: [],
     reportMonth: monthStart(new Date()), reportLessons: [], pay: null,
     payments: [], moneyLoaded: false, staff: [], staffLoaded: false, currency: "AED", lateCancelHours: 12, timezone: "", packageStarts: {}, referrals: [], unmarked: [], unmarkedLoaded: false, cacheUsed: false, archivedView: { students: false, groups: false },
-    groups: [], groupsLoaded: false, scope: loadScope(),
+    groups: [], groupsLoaded: false, scope: loadScope(), timeOff: [],
     attn: "", studentFilter: "all", studentView: readStudentView()
   };
   const unsubs = [];
@@ -289,6 +289,7 @@ export async function renderTutor(root, user, boot) {
       loadStaff();
     }
     loadGroups();
+    loadTimeOff();
     // Lessons that were never marked are looked up right away, so the warning in the Today panel
     // is there when the page opens and not only after the first action.
     loadUnmarked();
@@ -690,7 +691,7 @@ export async function renderTutor(root, user, boot) {
     const pending = state.lessons.filter((l) => l.requestStatus === "pending");
     const unread = state.notifications.filter((n) => !n.read).length;
     // The Inbox counts what is waiting for an answer: open lesson requests and unread messages.
-    const inboxCount = pending.length + unreadMessages().length;
+    const inboxCount = pending.length + unreadMessages().length + timeOffWaiting().length;
     let html = headerHtml(user, unread, '<button class="btn ghost small" data-act="settings">Settings</button>') + offlineBarHtml();
     html += '<div class="wrap">';
     html += scopeSwitchHtml();
@@ -747,6 +748,8 @@ export async function renderTutor(root, user, boot) {
     if (pending.length) chips += chip("hot", "tab", 'data-tab="requests"', pending.length, plural(pending.length, "request", "requests"));
     if (admin && unpaid.length) chips += chip("warn", "tab", 'data-tab="reports"', unpaidTotal > 0 ? money(unpaidTotal) : unpaid.length, "unpaid");
     if (messages) chips += chip("", "tab", 'data-tab="requests"', messages, plural(messages, "new message", "new messages"));
+    const away = timeOffWaiting().length;
+    if (away) chips += chip("hot", "tab", 'data-tab="requests"', away, owner ? "time off to answer or cover" : "time off waiting");
     if (soon.length) chips += chip("", "attn", 'data-key="soon"', soon.length, "ending soon", state.attn === "soon");
 
     if (!chips) return '<p class="attn-ok">Nothing needs your attention right now.</p>';
@@ -1822,10 +1825,116 @@ export async function renderTutor(root, user, boot) {
     render();
   }
 
+
+  /* ---------- time off ---------- */
+
+  async function loadTimeOff() {
+    try {
+      const res = await api("GET", "/api/time-off");
+      state.timeOff = res.items || [];
+    } catch (e) {
+      state.timeOff = [];
+    }
+    render();
+  }
+
+  // Owner: requests to answer, and approved time off with lessons nobody covers yet.
+  // Teacher: their own requests still waiting.
+  function timeOffWaiting() {
+    return state.timeOff.filter((t) => t.status === "pending" || (owner && t.status === "approved" && t.uncovered > 0));
+  }
+
+  function dayText(day) {
+    return fmtDate(new Date(day + "T12:00:00"));
+  }
+
+  function timeOffDaysText(t) {
+    return t.firstDay === t.lastDay ? dayText(t.firstDay) : dayText(t.firstDay) + " – " + dayText(t.lastDay);
+  }
+
+  function timeOffRowHtml(t) {
+    const ended = new Date(t.until).getTime() <= Date.now();
+    const badge = t.status === "pending" ? '<span class="badge pending">Waiting for approval</span>'
+      : t.status === "approved" ? '<span class="badge ok">Approved</span>'
+      : t.status === "declined" ? '<span class="badge muted">Declined</span>'
+      : '<span class="badge muted">Cancelled</span>';
+    let lessons = "";
+    if (typeof t.lessons === "number") {
+      if (!t.lessons) lessons = "No lessons in these days";
+      else if (!t.uncovered) lessons = "All " + t.lessons + " " + plural(t.lessons, "lesson", "lessons") + " covered";
+      else lessons = t.uncovered + " of " + t.lessons + " " + plural(t.lessons, "lesson", "lessons") + " not covered";
+    }
+    let html = '<div class="row timeoff"><div class="row-main"><div class="row-title">' + (owner ? esc(t.name) + " · " : "") + esc(timeOffDaysText(t)) + " " + badge + "</div>" +
+      '<div class="row-sub">' + [t.note ? "\u201c" + esc(t.note) + "\u201d" : "", lessons ? (t.uncovered ? '<b class="warn-text">' + esc(lessons) + "</b>" : esc(lessons)) : "",
+        t.coverName ? "Cover: " + esc(t.coverName) : ""].filter(Boolean).join(" \u00b7 ") + "</div>";
+    if (owner && t.status === "approved" && !ended && t.uncovered && t.uncoveredLessons && t.uncoveredLessons.length) {
+      html += '<details class="timeoff-lessons"><summary>Show the lessons</summary><ul>' + t.uncoveredLessons.map((l) =>
+        "<li>" + esc(fmtDateTime(l.start)) + " · " + esc(l.name) + (l.group ? " (group)" : "") + "</li>").join("") +
+        (t.uncovered > t.uncoveredLessons.length ? "<li>…</li>" : "") + "</ul></details>";
+    }
+    if (owner && (t.status === "approved" || t.status === "pending") && !ended && t.uncovered && t.suggestions && t.suggestions.length) {
+      const label = (x) => x.name + (x.role === "tutor" ? " (owner)" : "") + " — " +
+        (x.away ? "also away" : x.clashes ? x.clashes + " " + plural(x.clashes, "clash", "clashes") : "free at those times") + " · " + x.load + " own " + plural(x.load, "lesson", "lessons");
+      html += '<div class="timeoff-cover"><label class="hint">Suggested cover, best first' + (t.status === "pending" ? " (approve first to set it)" : "") + "</label>" +
+        '<div class="row-actions"><select aria-label="Who covers" data-timeoff-by="' + esc(t.id) + '">' +
+        t.suggestions.map((x) => '<option value="' + esc(x.uid) + '">' + esc(label(x)) + "</option>").join("") + "</select>" +
+        (t.status === "approved" ? '<button type="button" class="btn small primary" data-act="timeoff-cover" data-id="' + esc(t.id) + '">' + (t.coverBy ? "Add this cover" : "Set as cover") + "</button>" : "") +
+        "</div></div>";
+    }
+    html += "</div><div class=\"row-actions\">";
+    if (t.status === "pending" && owner) {
+      html += '<button class="btn small primary" data-act="timeoff-approve" data-id="' + esc(t.id) + '">Approve</button>' +
+        '<button class="btn small ghost" data-act="timeoff-decline" data-id="' + esc(t.id) + '">Decline</button>';
+    } else if (t.status === "pending") {
+      html += '<button class="btn small ghost" data-act="timeoff-withdraw" data-id="' + esc(t.id) + '">Withdraw</button>';
+    } else if (owner && t.status === "approved" && !ended) {
+      html += '<button class="btn small ghost" data-act="timeoff-cancel" data-id="' + esc(t.id) + '">Cancel time off</button>';
+    }
+    return html + "</div></div>";
+  }
+
+  function timeOffHtml() {
+    let html = '<div class="section-head"><h2>Time off</h2><button class="btn" data-act="timeoff-add">' + (owner ? "Add time off" : "Ask for time off") + "</button></div>";
+    if (!state.timeOff.length) {
+      return html + '<div class="empty"><p>' + (owner
+        ? "When a teacher asks for days off, it appears here with the lessons it affects and who could cover. You can also add time off yourself."
+        : "Ask here for days you cannot teach. The owner approves it and arranges cover for your lessons.") + "</p></div>";
+    }
+    return html + '<div class="panel">' + state.timeOff.map(timeOffRowHtml).join("") + "</div>" +
+      (owner ? '<p class="hint">Cover is set for all the teacher\'s students and groups for exactly those days. Nothing is cancelled or moved for you: lessons nobody covers stay on the schedule.</p>' : "");
+  }
+
+  function openTimeOff() {
+    const today = new Date();
+    const iso = (d) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+    const who = owner ? '<div class="field"><label for="toWho">Who</label><select id="toWho">' +
+      state.staff.map((t) => '<option value="' + esc(t.uid) + '">' + esc((t.name || t.email) + (t.self ? " (you)" : "")) + "</option>").join("") + "</select></div>" : "";
+    const modal = openModal({
+      title: owner ? "Add time off" : "Ask for time off",
+      body: '<p class="hint" style="margin-bottom:12px">' + (owner ? "Approved straight away. Then choose who covers in the Inbox." : "The owner is notified and approves it. Your lessons stay on the schedule until cover is arranged.") + "</p>" +
+        who + '<div class="row2">' + field("toFirst", "First day off", "date", iso(today), 'required min="' + iso(today) + '"') +
+        field("toLast", "Last day off", "date", iso(today), 'required min="' + iso(today) + '"') + "</div>" +
+        field("toNote", "Reason (optional)", "text", "", 'maxlength="200"'),
+      submitLabel: owner ? "Add" : "Send request",
+      onSubmit: async (form) => {
+        const body = { firstDay: form.querySelector("#toFirst").value, lastDay: form.querySelector("#toLast").value, note: form.querySelector("#toNote").value };
+        if (owner) body.uid = form.querySelector("#toWho").value;
+        await api("POST", "/api/time-off", body);
+        toast(owner ? "Time off added" : "Request sent");
+        modal.close();
+        loadTimeOff();
+      }
+    });
+    const first = modal.dialog.querySelector("#toFirst");
+    const last = modal.dialog.querySelector("#toLast");
+    if (first && last) first.addEventListener("change", () => { if (last.value < first.value) last.value = first.value; last.min = first.value; });
+  }
+
   // The Inbox: what is waiting for an answer. Lesson requests first, because they need a decision.
   function requestsTab(pending) {
     const messages = state.notifications.filter((n) => n.type === "message");
-    let html = '<div class="section-head"><h2>Lesson requests</h2></div>';
+    let html = timeOffHtml();
+    html += '<div class="section-head" style="margin-top:20px"><h2>Lesson requests</h2></div>';
     if (!pending.length) {
       html += '<div class="empty"><h2>No open requests</h2><p>When a student asks to move or cancel a lesson, it appears here for you to approve.</p></div>';
     } else {
@@ -3212,6 +3321,7 @@ export async function renderTutor(root, user, boot) {
       if (state.tab === "schedule") load();
       else if (state.tab === "reports") loadReport();
       else if (state.tab === "groups") loadGroups();
+      else if (state.tab === "requests") loadTimeOff();
       render();
     } else if (act === "attn") {
       const key = btn.getAttribute("data-key");
@@ -3573,6 +3683,42 @@ export async function renderTutor(root, user, boot) {
       }
       render();
       loadWeek();
+    } else if (act === "timeoff-add") {
+      if (owner && !state.staffLoaded) await loadStaff();
+      openTimeOff();
+    } else if (act === "timeoff-approve" || act === "timeoff-decline" || act === "timeoff-withdraw" || act === "timeoff-cancel" || act === "timeoff-cover") {
+      const id = btn.getAttribute("data-id");
+      const t = state.timeOff.find((x) => x.id === id);
+      if (!t) return;
+      let path = "/api/time-off/" + encodeURIComponent(id);
+      let body = {};
+      let done = "Saved";
+      if (act === "timeoff-approve" || act === "timeoff-decline") { path += "/decide"; body = { approve: act === "timeoff-approve" }; done = act === "timeoff-approve" ? "Approved" : "Declined"; }
+      else if (act === "timeoff-withdraw") {
+        if (!confirmAction("Withdraw your time off request for " + timeOffDaysText(t) + "?")) return;
+        path += "/cancel"; done = "Withdrawn";
+      } else if (act === "timeoff-cancel") {
+        if (!confirmAction("Cancel " + t.name + "'s time off for " + timeOffDaysText(t) + "?" + (t.coverBy ? " Cover already set stays until you end it in Settings → Staff." : ""))) return;
+        path += "/cancel"; done = "Time off cancelled";
+      } else {
+        const sel = root.querySelector('[data-timeoff-by="' + id + '"]');
+        if (!sel) return;
+        path += "/cover"; body = { by: sel.value };
+      }
+      btn.disabled = true;
+      try {
+        const r = await api("POST", path, body);
+        if (act === "timeoff-cover") {
+          const n = (r.changed || []).length + (r.groups || []).length;
+          const skipped = (r.skipped || []).map((x) => x.name + " (" + x.reason + ")");
+          toast(n ? "Cover set for " + n + " " + plural(n, "student or group", "students and groups") + (skipped.length ? ". Skipped: " + skipped.join(", ") : "")
+            : skipped.length ? "Nothing changed. Skipped: " + skipped.join(", ") : "Already covered", skipped.length && !n ? "error" : undefined);
+        } else toast(done);
+        loadTimeOff();
+      } catch (err) {
+        toast(err.message, "error");
+        btn.disabled = false;
+      }
     } else if (act === "pay-download") {
       downloadPay();
     } else if (act === "pay-mark" || act === "pay-unmark") {
