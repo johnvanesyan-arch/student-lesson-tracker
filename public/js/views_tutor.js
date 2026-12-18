@@ -91,13 +91,71 @@ export async function renderTutor(root, user, boot) {
     if (lesson.group) return teachesGroup(lesson.group);
     return teachesStudent(studentOf(lesson));
   }
+
+  /* ---------- owner: "My teaching" or "School" ---------- */
+
+  // "School" shows everything. "My teaching" shows only what the owner teaches: students and
+  // groups with nobody chosen (they are the owner's), the owner chosen, or the owner covering.
+  function loadScope() {
+    try {
+      return localStorage.getItem("ownerScope") === "mine" ? "mine" : "school";
+    } catch (e) {
+      return "school";
+    }
+  }
+
+  function mineOnly() {
+    return owner && state.scope === "mine";
+  }
+
+  function ownerTeaches(x) {
+    const list = Array.isArray(x && x.teachers) ? x.teachers : [];
+    return !list.length || list.indexOf(user.uid) !== -1 || activeCoverOf(x).some((c) => c.uid === user.uid);
+  }
+
+  const SCOPED = ["students", "lessons", "doneLessons", "scheduledLessons", "calLessons", "weekLessons", "unmarked", "groups", "notifications"];
+
+  // Runs fn with the lists narrowed to the owner's own teaching, then puts the full lists back,
+  // so clicks and dialogs keep working on everything.
+  function inScope(fn) {
+    if (!mineOnly()) return fn();
+    const groups = state.groups.filter(ownerTeaches);
+    const groupIds = new Set(groups.map((g) => g.id));
+    const own = new Set(state.students.filter(ownerTeaches).map((x) => x.id));
+    // Members of the owner's groups are listed too, as they are for a group's teacher.
+    const visible = new Set(own);
+    groups.forEach((g) => (Array.isArray(g.members) ? g.members : []).forEach((id) => visible.add(id)));
+    const lessonMine = (l) => !!l && (l.group ? groupIds.has(l.group) : own.has(l.student));
+    const keep = {
+      students: (x) => visible.has(x.id),
+      groups: (g) => groupIds.has(g.id),
+      notifications: (n) => !(n && n.meta && n.meta.studentId) || visible.has(n.meta.studentId)
+    };
+    const saved = {};
+    SCOPED.forEach((k) => {
+      saved[k] = state[k];
+      if (Array.isArray(state[k])) state[k] = state[k].filter(keep[k] || lessonMine);
+    });
+    try {
+      return fn();
+    } finally {
+      SCOPED.forEach((k) => { state[k] = saved[k]; });
+    }
+  }
+
+  function scopeSwitchHtml() {
+    if (!owner) return "";
+    const b = (id, label) => '<button type="button" class="f' + (state.scope === id ? " on" : "") + '" data-act="scope" data-scope="' + id +
+      '" aria-pressed="' + (state.scope === id) + '">' + label + "</button>";
+    return '<div class="filters scope-switch" role="group" aria-label="View">' + b("mine", "My teaching") + b("school", "School") + "</div>";
+  }
   const state = {
     tab: "students", students: [], lessons: [], doneLessons: [], scheduledLessons: [], notifications: [], search: "",
     calMonth: monthStart(new Date()), calDay: "", calView: "calendar", calLessons: [],
     weekStart: mondayOf(new Date()), weekLessons: [],
     reportMonth: monthStart(new Date()), reportLessons: [],
     payments: [], moneyLoaded: false, staff: [], staffLoaded: false, currency: "AED", timezone: "", packageStarts: {}, referrals: [], unmarked: [], unmarkedLoaded: false, cacheUsed: false, archivedView: { students: false, groups: false },
-    groups: [], groupsLoaded: false,
+    groups: [], groupsLoaded: false, scope: loadScope(),
     attn: "", studentFilter: "all", studentView: readStudentView()
   };
   const unsubs = [];
@@ -589,29 +647,8 @@ export async function renderTutor(root, user, boot) {
     const caret = wasSearch ? active.selectionStart : null;
     const ui = captureUi();
 
-    const pending = state.lessons.filter((l) => l.requestStatus === "pending");
-    const unread = state.notifications.filter((n) => !n.read).length;
-    // The Inbox counts what is waiting for an answer: open lesson requests and unread messages.
-    const inboxCount = pending.length + unreadMessages().length;
-
-    let html = headerHtml(user, unread, '<button class="btn ghost small" data-act="settings">Settings</button>') + offlineBarHtml();
-    html += '<div class="wrap">';
-    // The day's lessons come first on the home tab: marking them done is the most frequent job.
-    if (state.tab === "students") html += todayPanelHtml();
-    html += attentionHtml(pending);
-    html += '<nav class="tabs">' +
-      tabHtml("students", "Students", state.students.filter((s) => !s.archived).length, false) +
-      tabHtml("groups", "Groups", state.groups.filter((g) => !g.archived).length, false) +
-      tabHtml("schedule", "Schedule", displayItems(upcoming()).length, false) +
-      tabHtml("requests", "Inbox", inboxCount, inboxCount > 0) +
-      tabHtml("reports", "Money", state.payments.filter((p) => !p.paid).length, state.payments.some((p) => !p.paid)) +
-      "</nav>";
-    if (state.tab === "students") html += studentsTab();
-    else if (state.tab === "groups") html += groupsTab();
-    else if (state.tab === "schedule") html += scheduleTab(pending);
-    else if (state.tab === "reports") html += reportsTab();
-    else html += requestsTab(pending);
-    html += "</div>";
+    if (mineOnly() && state.tab === "reports") state.tab = "students";
+    const html = inScope(() => pageHtml());
 
     root.innerHTML = html;
     stripOwnerOnly(root);
@@ -625,6 +662,33 @@ export async function renderTutor(root, user, boot) {
         if (caret !== null) el.setSelectionRange(caret, caret);
       }
     }
+  }
+
+  function pageHtml() {
+    const pending = state.lessons.filter((l) => l.requestStatus === "pending");
+    const unread = state.notifications.filter((n) => !n.read).length;
+    // The Inbox counts what is waiting for an answer: open lesson requests and unread messages.
+    const inboxCount = pending.length + unreadMessages().length;
+    let html = headerHtml(user, unread, '<button class="btn ghost small" data-act="settings">Settings</button>') + offlineBarHtml();
+    html += '<div class="wrap">';
+    html += scopeSwitchHtml();
+    // The day's lessons come first on the home tab: marking them done is the most frequent job.
+    if (state.tab === "students") html += todayPanelHtml();
+    html += attentionHtml(pending);
+    html += '<nav class="tabs">' +
+      tabHtml("students", "Students", state.students.filter((s) => !s.archived).length, false) +
+      tabHtml("groups", "Groups", state.groups.filter((g) => !g.archived).length, false) +
+      tabHtml("schedule", "Schedule", displayItems(upcoming()).length, false) +
+      tabHtml("requests", "Inbox", inboxCount, inboxCount > 0) +
+      (mineOnly() ? "" : tabHtml("reports", owner ? "Money" : "Report", state.payments.filter((p) => !p.paid).length, state.payments.some((p) => !p.paid))) +
+      "</nav>";
+    if (state.tab === "students") html += studentsTab();
+    else if (state.tab === "groups") html += groupsTab();
+    else if (state.tab === "schedule") html += scheduleTab(pending);
+    else if (state.tab === "reports") html += reportsTab();
+    else html += requestsTab(pending);
+    html += "</div>";
+    return html;
   }
 
   function stat(num, lbl, cls) {
@@ -656,9 +720,10 @@ export async function renderTutor(root, user, boot) {
       (expanded === undefined ? "" : ' aria-expanded="' + expanded + '"') + "><b>" + num + "</b> " + esc(label) + "</button>";
 
     let chips = "";
-    if (owner && due.length) chips += chip("hot", "attn", 'data-key="due"', due.length, "need a package", state.attn === "due");
+    const admin = owner && !mineOnly();
+    if (admin && due.length) chips += chip("hot", "attn", 'data-key="due"', due.length, "need a package", state.attn === "due");
     if (pending.length) chips += chip("hot", "tab", 'data-tab="requests"', pending.length, plural(pending.length, "request", "requests"));
-    if (unpaid.length) chips += chip("warn", "tab", 'data-tab="reports"', unpaidTotal > 0 ? money(unpaidTotal) : unpaid.length, "unpaid");
+    if (admin && unpaid.length) chips += chip("warn", "tab", 'data-tab="reports"', unpaidTotal > 0 ? money(unpaidTotal) : unpaid.length, "unpaid");
     if (messages) chips += chip("", "tab", 'data-tab="requests"', messages, plural(messages, "new message", "new messages"));
     if (soon.length) chips += chip("", "attn", 'data-key="soon"', soon.length, "ending soon", state.attn === "soon");
 
@@ -679,15 +744,16 @@ export async function renderTutor(root, user, boot) {
   }
 
   function hasUnpaid(s) {
+    if (mineOnly()) return false;
     return state.payments.some((p) => p.student === s.id && !p.paid);
   }
 
   // The quick filters above the student list. "Need a package" and "ending soon" follow the same
   // rules as the chips at the top of the page.
   const STUDENT_FILTERS = [
-    { id: "due", label: "Need a package", test: (s) => needsPackage(s) },
+    { id: "due", label: "Need a package", test: (s) => needsPackage(s), admin: true },
     { id: "soon", label: "Ending soon", test: (s) => !s.paused && compute(s).status === "soon" },
-    { id: "unpaid", label: "Unpaid", test: (s) => hasUnpaid(s) },
+    { id: "unpaid", label: "Unpaid", test: (s) => hasUnpaid(s), admin: true },
     { id: "paused", label: "Paused", test: (s) => !!s.paused }
   ];
 
@@ -698,6 +764,7 @@ export async function renderTutor(root, user, boot) {
       '" aria-pressed="' + (state.studentFilter === id) + '">' + esc(label) + " " + n + "</button>";
     let html = '<div class="filters">' + chip("all", "All", current.length);
     STUDENT_FILTERS.forEach((f) => {
+      if (f.admin && mineOnly()) return;
       // A filter with nobody in it is left out, unless it is the one in use.
       if (f.id === "unpaid" && !state.moneyLoaded) return;
       // Packages are the owner's job, so a teacher is not shown that filter.
@@ -730,7 +797,7 @@ export async function renderTutor(root, user, boot) {
     const archivedCount = state.students.filter((s) => s.archived).length;
     const current = sortedStudents().filter((s) => (state.archivedView.students ? !!s.archived : !s.archived));
     // Filters are for the current students; the archive is shown whole.
-    const filter = state.archivedView.students ? null : STUDENT_FILTERS.find((f) => f.id === state.studentFilter);
+    const filter = state.archivedView.students ? null : STUDENT_FILTERS.find((f) => f.id === state.studentFilter && !(f.admin && mineOnly()));
     const list = current
       .filter((s) => !filter || filter.test(s))
       .filter((s) => !q || s.name.toLowerCase().indexOf(q) !== -1 || (s.note || "").toLowerCase().indexOf(q) !== -1);
@@ -742,7 +809,7 @@ export async function renderTutor(root, user, boot) {
       (archivedCount || state.archivedView.students ? '<button class="btn ghost small" data-act="toggle-archived" data-kind="students">' + (state.archivedView.students ? "Show current students" : "Archived (" + archivedCount + ")") + "</button>" : "") +
       '<button class="btn primary" data-act="add-student">+ Add student</button></div></div>';
     // Without a connection the copy saved on this device is used.
-    if (!state.students.length && !state.cacheUsed) {
+    if (!state.students.length && !state.cacheUsed && !mineOnly()) {
       const cached = readCache("tutor");
       if (cached && cached.students && cached.students.length) {
         state.students = cached.students;
@@ -753,6 +820,10 @@ export async function renderTutor(root, user, boot) {
 
     if (!state.students.length && !owner) {
       return html + '<div class="empty"><h2>No students are assigned to you yet</h2><p>When the owner adds you as a student\'s teacher, the student appears here.</p></div>';
+    }
+    if (!state.students.length && mineOnly()) {
+      return html + '<div class="empty"><h2>You don\'t teach any students yourself</h2><p>Every student has another teacher. Switch to School to see everyone.</p>' +
+        '<button class="btn" data-act="scope" data-scope="school">Show School</button></div>';
     }
     if (!state.students.length) {
       return html + '<div class="empty"><h2>No students yet</h2><p>Add your first student with their package and weekly lesson times.</p>' +
@@ -860,7 +931,7 @@ export async function renderTutor(root, user, boot) {
     const referrer = s.referredBy ? byId(s.referredBy) : null;
     const referredBadge = referrer ? '<span class="badge accent">Referred by ' + esc(referrer.name) + "</span>" : "";
     const account = (s.user ? '<span class="badge accent">Has account</span>' : '<span class="badge muted">No account yet</span>') + groupBadges + referredBadge + coverBadges(s);
-    const unpaid = state.payments.some((p) => p.student === s.id && !p.paid) ? '<span class="badge soon">Not paid</span>' : "";
+    const unpaid = hasUnpaid(s) ? '<span class="badge soon">Not paid</span>' : "";
     const noSchedule = c.perWeek <= 0 && !(Array.isArray(s.slots) && s.slots.length);
     const groupOnly = noSchedule && groupsOf(s.id).length > 0;
     const over = !s.paused && booked > c.remaining
@@ -1048,7 +1119,7 @@ export async function renderTutor(root, user, boot) {
       ? '<div class="panel group-panel">' + members.map((m) =>
           '<div class="row"><div class="row-main"><div class="row-title">' + esc(m.name) + "</div>" +
           '<div class="row-sub">' + m.remaining + " " + plural(Number(m.remaining), "lesson", "lessons") + " left" + (m.paused ? " · paused" : "") + "</div></div>" +
-          (m.unpaid ? '<span class="badge soon">Not paid</span>' : "") + "</div>").join("") + "</div>"
+          (m.unpaid && !mineOnly() ? '<span class="badge soon">Not paid</span>' : "") + "</div>").join("") + "</div>"
       : '<p class="hint">No students yet. Open Details to add someone.</p>';
     return '<article class="card group-card' + (g.paused ? " paused" : "") + '">' +
       '<div class="card-head"><div><h3>' + esc(g.name) + "</h3>" + (g.note ? '<p class="note">' + esc(g.note) + "</p>" : "") +
@@ -2837,7 +2908,13 @@ export async function renderTutor(root, user, boot) {
     const id = btn.getAttribute("data-id");
     if (!owner && OWNER_ACTS.indexOf(act) !== -1) return;
 
-    if (act === "tab") {
+    if (act === "scope") {
+      state.scope = btn.getAttribute("data-scope") === "mine" ? "mine" : "school";
+      state.attn = "";
+      if (state.scope === "mine" && (state.studentFilter === "due" || state.studentFilter === "unpaid")) state.studentFilter = "all";
+      try { localStorage.setItem("ownerScope", state.scope); } catch (err) { /* private mode */ }
+      render();
+    } else if (act === "tab") {
       state.tab = btn.getAttribute("data-tab");
       if (state.tab === "schedule") load();
       else if (state.tab === "reports") loadReport();
