@@ -582,6 +582,21 @@ What a group substitute does *not* get: the members' individual lessons (those s
 student's own teachers and cover), their links and materials (`teachesStudent`), or the group's call
 link (owner only, as for the group's own teachers).
 
+**Start date (added 18 Dec 2026).** A cover entry may carry `from` (the start of the chosen day), for
+an absence known in advance. Student, group and "Cover all" forms have a "Starting on" field; today
+means straight away, and no `from` is stored for a start that is not ahead.
+- `activeCover` counts an entry only from `from` on; `liveCover` (not ended, started or not) is what is
+  kept on the record and what the app sends back when the list is edited, so a planned entry is never
+  dropped by an edit.
+- Limits: the start can be at most 90 days ahead, and the cover lasts at most 90 days from its start.
+- The hourly scheduler restamps a student (or a group's members) when an entry's start has come and the
+  cover teacher is not yet in `teacherIds`, so access begins within an hour of midnight that day.
+- The cover teacher is told when the cover is saved ("From … until …"), and again on the start day:
+  the hourly scheduler sends "Your cover starts today" once per cover teacher and start date, listing
+  every student and group it covers. It waits until 7 am in the school's time zone so nobody is woken
+  at midnight, and only for a start in the last 24 hours. Clash checks count cover only once it has
+  started.
+
 ---
 
 ## 11b. Merged with the live code (17 Dec 2026)
@@ -726,3 +741,136 @@ Possibly custom claims (section 3).
 | `firestore.indexes.proposed.json` | live indexes + 6 teacher indexes; not tested (emulator ignores indexes) |
 | `tests/rules.test.mjs` | 16 emulator checks; `RULES_FILE=…` runs them against another rules file |
 | `tests/README.md`, `tests/package.json`, `tests/firebase.json` | how to run them |
+
+---
+
+## 13. Teacher pay (18 Dec 2026)
+
+Decided with the owner: hourly rates set by the owner; a teacher is paid for lessons marked done
+(and, once it exists, a student no-show); the teacher paid is whoever marks the lesson done; a group
+lesson is paid once per session at a separate group rate.
+
+- **Rates.** `users/{uid}.payRate` and `groupPayRate` (per hour, school currency, empty = not set),
+  plus `payRates: [{ from, rate, groupRate }]`. A change applies from its date; lessons before the first
+  rate use the first rate. Set in Settings → Staff accounts → Pay rates (`POST /tutors/:uid/pay`, owner
+  only). Only the owner and the person can read a `users` record, so teachers never see each other's rates.
+- **Who taught.** Marking a lesson done stores `lessons.taughtBy`. A teacher marking: that teacher. The
+  owner marking: a running cover teacher, else the only teacher, else the owner if nobody is assigned,
+  else `""` (undecided). The owner may name someone (`taughtBy` on lesson-done, group-lessons/done and
+  `PATCH /lessons`). Undo removes it. Lessons marked before this change have no `taughtBy`; the report
+  uses the student's or group's only teacher, or the owner if none, else lists them as undecided.
+- **Report.** `GET /pay?month=YYYY-MM` (school time zone): per staff member, lessons, group sessions,
+  hours, amount and each line. A group session (one record per member) counts once. Owner gets all
+  staff and the undecided lessons, which they settle with `POST /pay/taught-by`; a teacher gets only
+  their own. Shown in Money (owner, "Teacher pay") and Report (teacher, "Your pay").
+- **Not included:** recording that pay was handed over, and exporting pay. A lesson with no rate at the
+  time counts in hours but not in the amount ("without rate").
+
+**Student no-show (18 Dec 2026).** Decided: a no-show uses a lesson from the package. Stored as
+`status: "done"` with `noShow: true`, so package counting, undo, the scheduler, exports of done lessons
+and pay all treat it as done. A "No-show" button sits next to every Done button (individual lessons and
+each group member); `lesson-done` takes `noShow: true`; the lesson form has "no-show" as a status; undo
+or any status other than done removes it. The student sees "Missed (counted)" and a notice. The monthly
+report gets a No-show column, and "Missed" is renamed "Not marked" (lessons past and never marked).
+
+**Late cancellation (18 Dec 2026).** Decided: cut-off 12 hours (Settings, 0 = off, `config/app.lateCancelHours`).
+A student's cancel request inside the cut-off is stored with `requestLate: true`; the student is warned in
+the form. Approving it records the lesson as done with `noShow` and `lateCancel` (lesson used, teacher paid,
+"Late cancel" label); "Waive: keep credit" cancels it as before (`lateWaived: true`). An empty package
+refuses the late approval and suggests waiving. Groups: students cannot cancel; "I can't attend" now says
+the lesson still counts, and "Done for all" records those members as no-shows. A whole-group move keeps
+everyone's credit (unchanged). Not covered: a late *move* request, and staff cancelling directly (staff
+choose: Cancel keeps the credit, No-show uses it).
+
+**Profit per month (18 Dec 2026).** Owner only, in Money under the monthly report (`GET /pay` returns
+`profit`; teachers get `null` and never see prices). Earned = each lesson record used that month (done,
+no-show, late cancel; a group session counts each member's record) valued at that student's amount ÷ size
+from their latest package with a price created before the lesson (the earliest if none is older), paid or
+not. Free packages are ignored; a student with no priced package counts as 0 and is reported. Profit =
+earned − teacher pay, overall and per teacher (by who taught). Cash in = packages marked paid that month,
+shown alongside because it can cover other months. Limits: an estimate, not accounting; owner's own
+lessons show pay 0 unless the owner sets a rate for themself.
+
+**Recording teacher pay (18 Dec 2026).** Owner records a month as paid per teacher (Money → Teacher pay →
+open a teacher → Record payment: amount, prefilled with the month's pay and editable, plus an optional
+note). Stored server-only in `payouts/{uid}_{YYYY-MM}` (`amount`, `note`, `paidAt`, `paidBy`, `orgId`; no
+client rules, so clients cannot read it directly). `POST /pay/paid` records or replaces it and notifies the
+teacher; `POST /pay/unpaid` removes it; both owner only and org-checked. `GET /pay` attaches `payout` to
+each row (a teacher gets only their own). The month is not locked: lessons marked afterwards change the
+amount, and the screen shows "Paid X · Y more due". "Download pay" (owner: everyone; teacher: "Download
+my pay") gives one CSV row per paid lesson, then each teacher's total and the recorded payment.
+
+**Teacher time off (18 Dec 2026).** Decided: teacher asks, owner approves; one substitute suggested, ranked;
+nothing is cancelled automatically. `timeOff/{id}` (`uid`, `orgId`, `firstDay`/`lastDay` as school-time
+days, `from`/`until` = start of the first day to start of the day after the last, `note`, `status` pending
+/ approved / declined / withdrawn / cancelled, `coverBy`). Server-only collection (no client rules).
+Routes: `POST /time-off` (teacher: for themself, pending, owners notified with the lesson count; owner:
+for any staff of the school, approved, that person notified; up to a year ahead, at most 90 days, no
+overlap with their own pending/approved time off), `GET /time-off` (owner: all current and coming, with
+the affected lessons, how many are uncovered, and suggestions; teacher: their own, no suggestions),
+`POST /time-off/:id/decide`, `/cancel` (teacher withdraws while pending; owner cancels any; cover already
+set stays), `/cover` (approved only; runs cover-all, now the shared `coverAll()`, for exactly
+from–until). Affected lessons = scheduled lessons in the period of the teacher's own students and groups;
+covered = cover running at the lesson's start from someone else, or the student has another own
+teacher. Ranking: not away at the same time, then fewest clashes with those lessons, then fewest own
+lessons in the period. Hourly: approved time off starting within 2 days with uncovered lessons warns
+the owners once. Limit: a student or group holds one cover entry per substitute, so time-off cover by
+someone already covering a different period replaces that entry (existing cover-all behaviour).
+
+**Changing who taught (18 Dec 2026).** Every line in the owner's Teacher pay has "Change": the owner
+picks any staff member of the school and the lesson (or every member's record of a group session)
+moves to that teacher's pay (`POST /pay/taught-by`, owner only, done lessons only). The teacher who
+loses the lesson and the one who gets it are notified (not the owner, and nobody when nothing changes).
+Lessons from before "who taught" was recorded have no previous teacher stored, so only the new one is
+told. A month already recorded as paid is not locked: its badge shows the difference.
+
+**Unmarked lesson reminders (18 Dec 2026).** Decided: teachers once, the next morning; owner summary
+after 3 days. Hourly job, from 9 am school time (`unmarkedReminders`): lessons still "scheduled"
+before today. Teachers: one notification (type `unmarked`, at most one a day) listing the lessons of
+the previous two days not reminded about yet; each lesson (every member record of a group session) then
+gets `markReminderAt` and is never reminded again. Lessons with an open student request are left out
+(they wait for a decision). Responsible: cover running at the lesson's start, else the student's or
+group's own teachers, else the owners. Owners: one summary a day of lessons unmarked for 3+ days (up
+to 60 days back), per responsible teacher with the oldest date. Paused and archived students are
+skipped. Note for the first deploy: older unmarked lessons are not sent to teachers, but appear in
+the owner summary.
+
+**Phone numbers for teachers (18 Dec 2026).** Decided: per teacher; own teachers and running cover only.
+`users/{uid}.seePhones` (default off), set by the owner in Settings → Staff ("Phones: hidden/shown",
+`POST /tutors/:uid/see-phones`, teachers of this school only; owners always see phones). `studentPrivate`
+stays owner-only in the rules; a teacher who is switched on gets the phone, and only the phone, from
+`GET /students/:id` (`phoneShared: true`) when they teach the student one-to-one or cover them right now
+(`teachesStudent`). Group-only teachers never get it. The owner's notes are never sent to teachers. The
+details screen shows "Not shared" when it is off.
+
+**Group attendance (18 Dec 2026).** Group details → Attendance (owner and the group's teachers with
+running cover; `GET /groups/:id/attendance?days=30|90|0`, default 90). From each member's record of
+past sessions: done = there, done + noShow = missed ("told us" when `absentNotice` or `lateCancel`),
+all records cancelled = cancelled session, still scheduled = not marked. Per student: there, missed,
+told us, rate = there ÷ (there + missed); former members who have records are listed as "left". Per
+period: lessons held, average students per lesson, cancelled, not marked, and the last 8 sessions with
+who missed. Rates under 75% are highlighted (an arbitrary marker, not a rule).
+
+**Group waiting list (18 Dec 2026).** Decided: students and enquiries; the owner is told, nobody is
+added automatically. `groupWaitlist/{id}` (`groupId`, `orgId`, `studentId` or `name` + `contact`,
+`note`, `createdAt`), server-only (no client rules): enquiries carry contact details and group records
+are readable by teachers and students. Owner-only routes: `GET/POST /groups/:id/waitlist`,
+`/waitlist/:entryId/remove`, `/waitlist/:entryId/add` (full groups refused; an enquiry is first made a
+student through the normal New student form, prefilled, and its new id is sent). Adding a member
+directly also takes them off that group's list. A place opening (member removed, student deleted, max
+size raised) notifies the owners once per opening, naming who is first. The group card shows "N
+waiting" to the owner; deleting a group or a student removes their entries. Order is first come, first
+served; there is no reordering.
+
+### Review fixes before the deploy (Dec 2026)
+
+- Cover-all and time-off cover no longer replace cover the substitute already has for another
+  period: an overlapping or touching entry is joined into one; a separate period is left as it is
+  and the student or group is reported as skipped.
+- Time off counts a group session once (not once per member) in its counts, warnings and the
+  ranking of who could cover.
+- Time off for an owner covers the owner's own students and groups (those with no teachers).
+- Every hour, before ended cover is taken off, still-unmarked lessons of the last three days get
+  `responsible` (the uids responsible at the lesson's start; [] = owners). Unmarked reminders use
+  it, so a substitute is still reminded after the cover has ended. Moving a lesson clears it.
+- Add time off: the owner must choose who is away (no default).

@@ -16,12 +16,19 @@ function uids(list) {
   return Array.isArray(list) ? list.filter((u) => typeof u === "string" && u) : [];
 }
 
-// Cover entries whose end is still in the future.
+// Cover entries that have started and not yet ended. An entry without `from` started when it
+// was saved; one with `from` starts then (the scheduler restamps within the hour).
 function activeCover(student, now) {
   const at = (now || new Date()).getTime();
   return (Array.isArray(student && student.cover) ? student.cover : [])
-    .filter((c) => c && typeof c.uid === "string" && c.uid && toMillis(c.until) > at)
+    .filter((c) => c && typeof c.uid === "string" && c.uid && toMillis(c.until) > at && !(toMillis(c.from) > at))
     .map((c) => c.uid);
+}
+
+// Cover entries that have not ended yet, started or not. These are kept on the record.
+function liveCover(x, now) {
+  const at = (now || new Date()).getTime();
+  return (Array.isArray(x && x.cover) ? x.cover : []).filter((c) => c && typeof c.uid === "string" && c.uid && toMillis(c.until) > at);
 }
 
 // teacherIds = the student's own teachers, plus their active cover, plus the teachers and
@@ -63,4 +70,4 @@ function sameList(a, b) {
   return x.length === y.length && x.every((v, i) => v === y[i]);
 }
 
-module.exports = { activeCover, computeTeacherIds, accessFields, orgField, newStudentFields, sameList, toMillis };
+module.exports = { activeCover, liveCover, computeTeacherIds, accessFields, orgField, newStudentFields, sameList, toMillis };
