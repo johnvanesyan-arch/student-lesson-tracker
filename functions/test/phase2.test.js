@@ -266,6 +266,22 @@ test("new student created with a teacher is stamped from the start", async () =>
 
 /* ---------- staff accounts ---------- */
 
+test("owner can reset a staff password; nobody else can, and not across orgs", async () => {
+  const ok = await call("owner", "POST", "/tutors/tA/reset-password", { password: "newpass123" });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  const r = await fetch("http://" + process.env.FIREBASE_AUTH_EMULATOR_HOST +
+    "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=fake", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "tA@x.test", password: "newpass123", returnSecureToken: true })
+  });
+  assert.equal(r.status, 200);
+  assert.equal((await call("owner", "POST", "/tutors/tA/reset-password", { password: "short" })).status, 400);
+  assert.equal((await call("owner", "POST", "/tutors/owner/reset-password", { password: "newpass123" })).status, 400);
+  assert.equal((await call("owner", "POST", "/tutors/tX/reset-password", { password: "newpass123" })).status, 404);
+  assert.equal((await call("owner", "POST", "/tutors/nobody/reset-password", { password: "newpass123" })).status, 404);
+  assert.equal((await call("tB", "POST", "/tutors/tA/reset-password", { password: "newpass123" })).status, 403);
+});
+
 test("new staff are teachers; removing one takes them off students and groups", async () => {
   const add = await call("owner", "POST", "/tutors", { name: "Neu", email: "neu@x.test", password: "password123" });
   assert.equal(add.status, 201);
@@ -353,6 +369,134 @@ test("owner sets cover: the substitute sees and teaches the student, is told onc
   assert.equal((await call("owner", "POST", "/students/sB/cover", { cover: [] })).status, 200);
   assert.deepEqual((await get("students/sB")).teacherIds, ["tB"]);
   assert.equal((await call("tA", "GET", "/students/sB")).status, 404);
+});
+
+test("cover with a later start: nothing changes until the start, then the scheduler lets them in", async () => {
+  const day = 86400000;
+  const from = new Date(Date.now() + 3 * day).toISOString();
+  const until = new Date(Date.now() + 10 * day).toISOString();
+  const r = await call("owner", "POST", "/students/sB/cover", { cover: [{ uid: "tA", until: until, from: from }] });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.cover[0].from, from);
+  const s = await get("students/sB");
+  assert.equal(s.cover[0].from.toDate().toISOString(), from);
+  assert.deepEqual(s.teacherIds, ["tB"]); // not yet
+  assert.equal((await call("tA", "GET", "/students/sB")).status, 404);
+  const notes = (await db.collection("notifications").where("user", "==", "tA").get()).docs.map((d) => d.data().body);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /^From .* until /);
+
+  // Saving the same list again keeps the start and does not notify again; the scheduler waits too.
+  assert.equal((await call("owner", "POST", "/students/sB/cover", { cover: [{ uid: "tA", until: until, from: from }] })).status, 200);
+  await call("owner", "POST", "/scheduler/run");
+  assert.ok((await get("students/sB")).cover[0].from);
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tB"]);
+  assert.equal((await db.collection("notifications").where("user", "==", "tA").get()).size, 1);
+
+  // The start date comes: the next scheduler run restamps the student and the lessons.
+  await db.doc("students/sB").update({ cover: [{ uid: "tA", until: at(240), from: at(-0.5) }] });
+  await call("owner", "POST", "/scheduler/run");
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tA", "tB"]);
+  assert.deepEqual((await get("lessons/lB")).teacherIds, ["tA", "tB"]);
+  assert.equal((await call("tA", "GET", "/students/sB")).status, 200);
+  assert.equal((await call("tA", "PATCH", "/lessons/lB", { note: "covering" })).status, 200);
+});
+
+// A fixed-offset zone where the hour right now is in [lo, hi).
+function zoneWithHour(lo, hi) {
+  for (let off = -12; off <= 14; off++) {
+    const tz = off === 0 ? "Etc/GMT" : "Etc/GMT" + (off > 0 ? "-" : "+") + Math.abs(off); // Etc signs are reversed
+    const h = Number(new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "2-digit", hour12: false }).format(new Date())) % 24;
+    if (h >= lo && h < hi) return tz;
+  }
+  throw new Error("no zone with hour in " + lo + "-" + hi);
+}
+
+test("cover start reminder: sent once on the start day, from 7 am, listing everything it covers", async () => {
+  await makeUser("tC", "teacher", "org1");
+  const starts = async () => (await db.collection("notifications").where("user", "==", "tC").get()).docs
+    .map((d) => d.data()).filter((n) => n.title === "Your cover starts today");
+  const started = { uid: "tC", until: at(100), from: at(-1), for: "tB" };
+  await db.doc("students/sB").update({ cover: [started] });
+  await db.doc("groups/g").update({ cover: [started] });
+
+  // Before 7 am school time: access starts, the reminder waits.
+  assert.equal((await call("owner", "POST", "/settings/timezone", { timezone: zoneWithHour(0, 6) })).status, 200);
+  await call("owner", "POST", "/scheduler/run");
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tB", "tC"]);
+  assert.equal((await starts()).length, 0);
+
+  // From 7 am: one reminder naming the student and the group; later runs do not repeat it.
+  assert.equal((await call("owner", "POST", "/settings/timezone", { timezone: zoneWithHour(8, 22) })).status, 200);
+  await call("owner", "POST", "/scheduler/run");
+  await call("owner", "POST", "/scheduler/run");
+  const got = await starts();
+  assert.equal(got.length, 1);
+  assert.match(got[0].body, /sB/);
+  assert.match(got[0].body, /G/);
+
+  // Cover without a start date, or a start more than a day ago, gets no reminder.
+  await clearAll(); await seed(); await makeUser("tC", "teacher", "org1");
+  await call("owner", "POST", "/settings/timezone", { timezone: zoneWithHour(8, 22) });
+  await db.doc("students/sB").update({ cover: [{ uid: "tC", until: at(100) }] });
+  await db.doc("groups/g").update({ cover: [{ uid: "tC", until: at(100), from: at(-30) }] });
+  await call("owner", "POST", "/scheduler/run");
+  assert.equal((await starts()).length, 0);
+});
+
+test("cover start: bad dates are refused; a start in the past or today means now", async () => {
+  const day = 86400000;
+  const iso = (ms) => new Date(Date.now() + ms).toISOString();
+  const bad = [
+    { uid: "tA", from: iso(5 * day), until: iso(4 * day) }, // starts after it ends
+    { uid: "tA", from: iso(91 * day), until: iso(95 * day) }, // starts too far ahead
+    { uid: "tA", from: iso(10 * day), until: iso(101 * day) } // lasts too long
+  ];
+  for (const entry of bad) {
+    const r = await call("owner", "POST", "/students/sB/cover", { cover: [entry] });
+    assert.equal(r.status, 400, JSON.stringify(entry));
+  }
+  assert.deepEqual((await get("students/sB")).cover, []);
+  // 90 days from a later start is fine even past 90 days from today.
+  assert.equal((await call("owner", "POST", "/students/sB/cover", { cover: [{ uid: "tA", from: iso(10 * day), until: iso(99 * day) }] })).status, 200);
+  // A start already past is stored without `from` and gives access at once.
+  const now = await call("owner", "POST", "/students/sB/cover", { cover: [{ uid: "tA", from: iso(-day), until: iso(day) }] });
+  assert.equal(now.status, 200);
+  assert.equal(now.body.cover[0].from, undefined);
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tA", "tB"]);
+});
+
+test("cover all and group cover with a later start: stored with the start, access only once it comes", async () => {
+  await makeUser("tC", "teacher", "org1");
+  const day = 86400000;
+  const from = new Date(Date.now() + 2 * day).toISOString();
+  const until = new Date(Date.now() + 9 * day).toISOString();
+  const r = await call("owner", "POST", "/tutors/tB/cover", { by: "tC", from: from, until: until });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const sB = await get("students/sB");
+  assert.equal(sB.cover[0].for, "tB");
+  assert.equal(sB.cover[0].from.toDate().toISOString(), from);
+  assert.deepEqual(sB.teacherIds, ["tB"]);
+  assert.equal((await get("groups/g")).cover[0].from.toDate().toISOString(), from);
+  assert.deepEqual((await get("students/sA")).teacherIds, ["tA", "tB"]);
+  // Repeating the same request changes nothing.
+  const again = await call("owner", "POST", "/tutors/tB/cover", { by: "tC", from: from, until: until });
+  assert.deepEqual(again.body.changed, []);
+  assert.deepEqual(again.body.groups, []);
+
+  // The start comes: the scheduler lets tC in on the student and the group's members.
+  await db.doc("students/sB").update({ cover: [{ uid: "tC", until: at(200), from: at(-0.2), for: "tB" }] });
+  await db.doc("groups/g").update({ cover: [{ uid: "tC", until: at(200), from: at(-0.2), for: "tB" }] });
+  await call("owner", "POST", "/scheduler/run");
+  assert.deepEqual((await get("students/sB")).teacherIds, ["tB", "tC"]);
+  assert.deepEqual((await get("students/sA")).teacherIds, ["tA", "tB", "tC"]);
+  assert.deepEqual((await get("lessons/lA_group")).teacherIds, ["tA", "tB", "tC"]);
+
+  // Ending the cover all removes the entries.
+  const end = await call("owner", "POST", "/tutors/tB/cover", { by: "tC", end: true });
+  assert.equal(end.status, 200);
+  assert.deepEqual((await get("students/sB")).cover, []);
+  assert.deepEqual((await get("groups/g")).cover, []);
 });
 
 test("cover: owner only, and bad entries are refused without changing anything", async () => {
@@ -577,4 +721,727 @@ test("a new student's private fields go to studentPrivate, with access fields on
   assert.deepEqual(s.teacherIds, ["tA"]);
   assert.equal(s.orgId, "org1");
   assert.equal((await get("studentPrivate/" + id)).note, "n");
+});
+
+/* ---------- teacher pay ---------- */
+
+const monthOf = async (id) => { const d = (await get("lessons/" + id)).start.toDate(); return d.getUTCFullYear() + "-" + String(d.getUTCMonth() + 1).padStart(2, "0"); };
+
+test("pay rates: owner sets them, with history; teachers cannot; bad values refused", async () => {
+  const r = await call("owner", "POST", "/tutors/tA/pay", { rate: "60", groupRate: 90.5 });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const u = await get("users/tA");
+  assert.equal(u.payRate, 60);
+  assert.equal(u.groupPayRate, 90.5);
+  assert.equal(u.payRates.length, 1);
+  assert.equal((await call("owner", "POST", "/tutors/tA/pay", { rate: 70, groupRate: "" })).status, 200);
+  assert.equal((await get("users/tA")).payRates.length, 2);
+  assert.equal((await get("users/tA")).groupPayRate, null);
+  const list = (await call("owner", "GET", "/tutors")).body.tutors;
+  assert.equal(list.find((t) => t.uid === "tA").payRate, 70);
+  assert.equal((await call("tA", "POST", "/tutors/tA/pay", { rate: 999 })).status, 403);
+  assert.equal((await call("owner", "POST", "/tutors/tA/pay", { rate: -1 })).status, 400);
+  assert.equal((await call("owner", "POST", "/tutors/tA/pay", { rate: "abc" })).status, 400);
+  assert.equal((await call("owner", "POST", "/tutors/tX/pay", { rate: 10 })).status, 404);
+});
+
+test("who taught: recorded when marked done, by the marker or the usual teacher; cleared on undo", async () => {
+  // A teacher marking: that teacher, and a teacher cannot name someone else.
+  assert.equal((await call("tA", "POST", "/students/sA/lesson-done", { lessonId: "lA_own", taughtBy: "tB" })).status, 200);
+  assert.equal((await get("lessons/lA_own")).taughtBy, "tA");
+  // The owner marking: the only teacher; nobody assigned: the owner.
+  assert.equal((await call("owner", "POST", "/students/sB/lesson-done", { lessonId: "lB" })).status, 200);
+  assert.equal((await get("lessons/lB")).taughtBy, "tB");
+  assert.equal((await call("owner", "POST", "/students/sO/lesson-done", { lessonId: "lO" })).status, 200);
+  assert.equal((await get("lessons/lO")).taughtBy, "owner");
+  // Undo clears it; with running cover the substitute is the default; the owner may name someone.
+  assert.equal((await call("owner", "PATCH", "/lessons/lB", { status: "scheduled" })).status, 200);
+  assert.equal((await get("lessons/lB")).taughtBy, undefined);
+  await db.doc("students/sB").update({ cover: [{ uid: "tA", until: at(72) }] });
+  assert.equal((await call("owner", "PATCH", "/lessons/lB", { status: "done" })).status, 200);
+  assert.equal((await get("lessons/lB")).taughtBy, "tA");
+  assert.equal((await call("owner", "PATCH", "/lessons/lB", { taughtBy: "tB" })).status, 200);
+  assert.equal((await get("lessons/lB")).taughtBy, "tB");
+  assert.equal((await call("owner", "PATCH", "/lessons/lB", { taughtBy: "tX" })).status, 400); // other org
+  // Group: the group's teacher; the owner can name another.
+  const start = (await get("lessons/lA_group")).start.toDate().toISOString();
+  assert.equal((await call("owner", "POST", "/group-lessons/done", { groupId: "g", start: start, taughtBy: "tA" })).status, 200);
+  assert.equal((await get("lessons/lA_group")).taughtBy, "tA");
+});
+
+test("pay report: hours times rate, a group session paid once at the group rate, teachers see only their own", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  await call("owner", "POST", "/tutors/tA/pay", { rate: 60, groupRate: 90 });
+  await call("owner", "POST", "/tutors/tB/pay", { rate: 50, groupRate: 80 });
+  // Group g gets a second member, so its session has two lesson records.
+  const gStart = (await get("lessons/lA_group")).start;
+  await db.doc("groups/g").update({ members: ["sA", "sB"] });
+  await db.doc("lessons/lB_group").set({ student: "sB", user: "", orgId: "org1", teacherIds: ["tB"], status: "scheduled",
+    start: gStart, duration: 90, source: "group", group: "g", groupName: "G", note: "", requestStatus: "" });
+  await db.doc("lessons/lA_group").update({ duration: 90 });
+  assert.equal((await call("tB", "POST", "/group-lessons/done", { groupId: "g", start: gStart.toDate().toISOString() })).status, 200);
+  assert.equal((await call("tA", "POST", "/students/sA/lesson-done", { lessonId: "lA_own" })).status, 200);
+  assert.equal((await call("owner", "POST", "/students/sB/lesson-done", { lessonId: "lB" })).status, 200);
+  const sameMonth = (await monthOf("lA_group")) === (await monthOf("lA_own")) && (await monthOf("lA_own")) === (await monthOf("lB"));
+
+  const month = await monthOf("lA_group");
+  const r = await call("owner", "GET", "/pay?month=" + month);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const tB = r.body.teachers.find((t) => t.uid === "tB");
+  assert.equal(tB.groupLessons, 1); // two members, one session
+  assert.equal(tB.lines.find((l) => l.group).amount, 120); // 1.5 h x 80
+  if (sameMonth) {
+    assert.equal(tB.lessons, 1);
+    assert.equal(tB.amount, 120 + 50);
+    const tA = r.body.teachers.find((t) => t.uid === "tA");
+    assert.equal(tA.amount, 60);
+  }
+  // A teacher sees only their own line, never another teacher's or the unassigned list.
+  const mine = await call("tA", "GET", "/pay?month=" + month);
+  assert.deepEqual(mine.body.teachers.map((t) => t.uid), ["tA"]);
+  assert.deepEqual(mine.body.unassigned, []);
+  assert.equal((await call("u1", "GET", "/pay")).status, 403);
+});
+
+test("pay report: lessons nobody is set for are listed for the owner, and can be given a teacher", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  await call("owner", "POST", "/tutors/tB/pay", { rate: 50 });
+  await db.doc("students/sB").update({ teachers: ["tA", "tB"] });
+  assert.equal((await call("owner", "POST", "/students/sB/lesson-done", { lessonId: "lB" })).status, 200);
+  assert.equal((await get("lessons/lB")).taughtBy, ""); // two teachers: not decided
+  const month = await monthOf("lB");
+  let r = await call("owner", "GET", "/pay?month=" + month);
+  assert.equal(r.body.unassigned.length, 1);
+  assert.deepEqual(r.body.unassigned[0].lessonIds, ["lB"]);
+  assert.equal((await call("tB", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tB" })).status, 403);
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lO"], taughtBy: "tB" })).status, 400); // not done
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tB" })).status, 200);
+  r = await call("owner", "GET", "/pay?month=" + month);
+  assert.equal(r.body.unassigned.length, 0);
+  assert.equal(r.body.teachers.find((t) => t.uid === "tB").amount, 50);
+});
+
+test("pay report: a rate change applies from its date; earlier lessons use the first rate; no rate means unpriced", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  await db.doc("lessons/lA_own").update({ start: at(24) });
+  await db.doc("lessons/lA_group").update({ start: at(26) });
+  assert.equal((await call("tA", "POST", "/students/sA/lesson-done", { lessonId: "lA_own" })).status, 200);
+  const month = await monthOf("lA_own");
+  let r = await call("owner", "GET", "/pay?month=" + month);
+  let tA = r.body.teachers.find((t) => t.uid === "tA");
+  assert.equal(tA.unpriced, 1);
+  assert.equal(tA.lines[0].amount, null);
+  // Rate 40 from far back, 80 from after the lesson: the lesson keeps 40.
+  await db.doc("users/tA").update({ payRate: 80, payRates: [
+    { from: at(25), rate: 80, groupRate: null },
+    { from: at(-240), rate: 40, groupRate: null }
+  ] });
+  r = await call("owner", "GET", "/pay?month=" + month);
+  tA = r.body.teachers.find((t) => t.uid === "tA");
+  assert.equal(tA.amount, 40);
+  // Only a later rate: the lesson uses that first rate.
+  await db.doc("users/tA").update({ payRates: [{ from: at(25), rate: 80, groupRate: null }] });
+  r = await call("owner", "GET", "/pay?month=" + month);
+  assert.equal(r.body.teachers.find((t) => t.uid === "tA").amount, 80);
+});
+
+/* ---------- student no-show ---------- */
+
+test("no-show: stored as done with noShow, uses a lesson, is paid, can be undone or changed", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  await call("owner", "POST", "/tutors/tA/pay", { rate: 60 });
+  const before = (await get("students/sA")).remaining;
+  const r = await call("tA", "POST", "/students/sA/lesson-done", { lessonId: "lA_own", noShow: true });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  let l = await get("lessons/lA_own");
+  assert.equal(l.status, "done");
+  assert.equal(l.noShow, true);
+  assert.equal(l.taughtBy, "tA");
+  assert.equal((await get("students/sA")).remaining, before - 1);
+  const hist = (await db.collection("history").where("student", "==", "sA").get()).docs.map((d) => d.data().note);
+  assert.ok(hist.some((n) => /^No-show: /.test(n)), JSON.stringify(hist));
+  const note = (await db.collection("notifications").where("user", "==", "u1").get()).docs.map((d) => d.data().title);
+  assert.ok(note.indexOf("Missed lesson recorded") !== -1);
+
+  // Paid like a taught lesson, and marked as a no-show in the pay lines.
+  const month = await monthOf("lA_own");
+  const pay = (await call("tA", "GET", "/pay?month=" + month)).body.teachers[0];
+  const line = pay.lines.find((x) => x.lessonIds.indexOf("lA_own") !== -1);
+  assert.equal(line.noShow, true);
+  assert.equal(line.amount, 60);
+
+  // The owner can turn it into a normal done lesson, and back; undo clears it and gives the lesson back.
+  assert.equal((await call("owner", "PATCH", "/lessons/lA_own", { status: "done", noShow: false })).status, 200);
+  assert.equal((await get("lessons/lA_own")).noShow, undefined);
+  assert.equal((await get("students/sA")).remaining, before - 1); // no second charge
+  assert.equal((await call("owner", "PATCH", "/lessons/lA_own", { status: "done", noShow: true })).status, 200);
+  assert.equal((await get("lessons/lA_own")).noShow, true);
+  assert.equal((await call("tA", "POST", "/lessons/lA_own/undo-done")).status, 200);
+  l = await get("lessons/lA_own");
+  assert.equal(l.status, "scheduled");
+  assert.equal(l.noShow, undefined);
+  assert.equal(l.taughtBy, undefined);
+  assert.equal((await get("students/sA")).remaining, before);
+});
+
+/* ---------- late cancellation ---------- */
+
+test("late cancellation: setting, owner only; default 12 hours", async () => {
+  assert.equal((await call("u1", "GET", "/settings")).body.lateCancelHours, 12);
+  assert.equal((await call("tA", "POST", "/settings/late-cancel", { hours: 24 })).status, 403);
+  assert.equal((await call("owner", "POST", "/settings/late-cancel", { hours: -1 })).status, 400);
+  assert.equal((await call("owner", "POST", "/settings/late-cancel", { hours: 2.5 })).status, 400);
+  assert.equal((await call("owner", "POST", "/settings/late-cancel", { hours: 24 })).status, 200);
+  assert.equal((await call("u1", "GET", "/settings")).body.lateCancelHours, 24);
+});
+
+test("late cancellation: approved late request uses the lesson and pays the teacher; waive keeps the credit", async () => {
+  await call("owner", "POST", "/settings/late-cancel", { hours: 72 }); // lA_own is 48 h away: late
+  const before = (await get("students/sA")).remaining;
+  let r = await call("u1", "POST", "/lessons/lA_own/request", { type: "cancel", note: "sick" });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal((await get("lessons/lA_own")).requestLate, true);
+  const staffNote = (await db.collection("notifications").where("user", "==", "tA").get()).docs.map((d) => d.data().title);
+  assert.ok(staffNote.some((t) => /cancel a lesson late/.test(t)), JSON.stringify(staffNote));
+
+  r = await call("tA", "POST", "/lessons/lA_own/decision", { approve: true });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.late, true);
+  const l = await get("lessons/lA_own");
+  assert.equal(l.status, "done");
+  assert.equal(l.noShow, true);
+  assert.equal(l.lateCancel, true);
+  assert.equal(l.taughtBy, "tA");
+  assert.equal(l.requestStatus, "approved");
+  assert.equal((await get("students/sA")).remaining, before - 1);
+  const told = (await db.collection("notifications").where("user", "==", "u1").get()).docs.map((d) => d.data().title);
+  assert.ok(told.indexOf("Your cancellation was approved") !== -1);
+  // Undo gives it back and clears the marks.
+  assert.equal((await call("owner", "POST", "/lessons/lA_own/undo-done")).status, 200);
+  assert.equal((await get("lessons/lA_own")).lateCancel, undefined);
+  assert.equal((await get("students/sA")).remaining, before);
+
+  // Waive: cancelled, credit kept.
+  assert.equal((await call("u1", "POST", "/lessons/lA_own/request", { type: "cancel" })).status, 200);
+  r = await call("owner", "POST", "/lessons/lA_own/decision", { approve: true, waive: true });
+  assert.equal(r.status, 200);
+  assert.equal((await get("lessons/lA_own")).status, "cancelled");
+  assert.equal((await get("lessons/lA_own")).lateWaived, true);
+  assert.equal((await get("students/sA")).remaining, before);
+});
+
+test("late cancellation: in time or rule off means a normal cancel; no lessons left is refused", async () => {
+  await call("owner", "POST", "/settings/late-cancel", { hours: 12 }); // 48 h away: in time
+  assert.equal((await call("u1", "POST", "/lessons/lA_own/request", { type: "cancel" })).status, 200);
+  assert.equal((await get("lessons/lA_own")).requestLate, false);
+  assert.equal((await call("u1", "POST", "/lessons/lA_own/withdraw")).status, 200);
+  await call("owner", "POST", "/settings/late-cancel", { hours: 0 });
+  assert.equal((await call("u1", "POST", "/lessons/lA_own/request", { type: "cancel" })).status, 200);
+  assert.equal((await get("lessons/lA_own")).requestLate, false);
+  assert.equal((await call("owner", "POST", "/lessons/lA_own/decision", { approve: true })).status, 200);
+  assert.equal((await get("lessons/lA_own")).status, "cancelled");
+
+  // Late with an empty package: refused, nothing changes.
+  await call("owner", "POST", "/settings/late-cancel", { hours: 72 });
+  await db.doc("lessons/lA_own").update({ status: "scheduled", requestStatus: "" });
+  await db.doc("students/sA").update({ remaining: 0 });
+  assert.equal((await call("u1", "POST", "/lessons/lA_own/request", { type: "cancel" })).status, 200);
+  const r = await call("owner", "POST", "/lessons/lA_own/decision", { approve: true });
+  assert.equal(r.status, 400);
+  assert.match(r.body.error, /Waive/);
+  assert.equal((await get("lessons/lA_own")).status, "scheduled");
+  assert.equal((await get("lessons/lA_own")).requestStatus, "pending");
+});
+
+test("group: 'Done for all' records members who said they cannot attend as no-shows", async () => {
+  const start = (await get("lessons/lA_group")).start.toDate().toISOString();
+  assert.equal((await call("u1", "POST", "/lessons/lA_group/absent", { note: "away" })).status, 200);
+  assert.equal((await call("u1", "POST", "/lessons/lA_group/request", { type: "cancel" })).status, 400); // groups cannot be cancelled
+  assert.equal((await call("tB", "POST", "/group-lessons/done", { groupId: "g", start: start })).status, 200);
+  const l = await get("lessons/lA_group");
+  assert.equal(l.status, "done");
+  assert.equal(l.noShow, true);
+});
+
+/* ---------- profit ---------- */
+
+test("profit: lessons valued at the latest paid-for package price, minus teacher pay, per teacher; owner only", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  const now = new Date();
+  const day = (d, h) => Timestamp.fromDate(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), d, h || 10)));
+  const month = now.getUTCFullYear() + "-" + String(now.getUTCMonth() + 1).padStart(2, "0");
+  // Lessons on the 10th (group, both members), 11th (sA own), 12th (sB own).
+  await db.doc("groups/g").update({ members: ["sA", "sB"] });
+  await db.doc("lessons/lA_group").update({ start: day(10) });
+  await db.doc("lessons/lB_group").set({ student: "sB", user: "", orgId: "org1", teacherIds: ["tB"], status: "scheduled",
+    start: day(10), duration: 60, source: "group", group: "g", groupName: "G", note: "", requestStatus: "" });
+  await db.doc("lessons/lA_own").update({ start: day(11) });
+  await db.doc("lessons/lB").update({ start: day(12) });
+  // sA: 500 for 10 (50 each). sB: 400 for 10 (40) long ago; 600 for 10 (60) bought on the 11th; a free one on the 11th too.
+  const pay = (id, student, amount, size, createdAt, paidAt) => db.doc("payments/" + id).set({ student: student, orgId: "org1", amount: amount, size: size,
+    paid: !!paidAt, paidAt: paidAt || null, createdAt: createdAt, note: "" });
+  await pay("p1", "sA", 500, 10, at(-24 * 400));
+  await pay("p2", "sB", 400, 10, at(-24 * 400));
+  await pay("p3", "sB", 600, 10, day(11), day(11));
+  await pay("p4", "sB", 0, 1, day(11, 12), day(11, 12));
+  await call("owner", "POST", "/tutors/tA/pay", { rate: 60 });
+  await call("owner", "POST", "/tutors/tB/pay", { rate: 50, groupRate: 80 });
+
+  assert.equal((await call("tB", "POST", "/group-lessons/done", { groupId: "g", start: day(10).toDate().toISOString() })).status, 200);
+  assert.equal((await call("tA", "POST", "/students/sA/lesson-done", { lessonId: "lA_own" })).status, 200);
+  assert.equal((await call("tB", "POST", "/students/sB/lesson-done", { lessonId: "lB" })).status, 200);
+
+  const r = await call("owner", "GET", "/pay?month=" + month);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const f = r.body.profit;
+  // Group: sA 50 + sB 40 (the 60 package came after) = 90, pay 80. sA own: 50, pay 60. sB own: 60, pay 50.
+  const tA = f.byTeacher.find((t) => t.uid === "tA");
+  const tB = f.byTeacher.find((t) => t.uid === "tB");
+  assert.deepEqual([tA.earned, tA.pay, tA.profit], [50, 60, -10]);
+  assert.deepEqual([tB.earned, tB.pay, tB.profit], [150, 130, 20]);
+  assert.equal(f.earned, 200);
+  assert.equal(f.pay, 190);
+  assert.equal(f.profit, 10);
+  assert.equal(f.cashIn, 600);
+  assert.equal(f.unpricedLessons, 0);
+
+  // Teachers get no prices or profit.
+  const t = await call("tB", "GET", "/pay?month=" + month);
+  assert.equal(t.body.profit, null);
+  assert.equal(t.body.teachers[0].earned, undefined);
+});
+
+/* ---------- recording teacher pay ---------- */
+
+test("payouts: owner records a month as paid; teacher sees only their own; difference shows; undo; checks", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  const now = new Date();
+  const month = now.getUTCFullYear() + "-" + String(now.getUTCMonth() + 1).padStart(2, "0");
+  const day = (d) => Timestamp.fromDate(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), d, 10)));
+  await db.doc("lessons/lA_own").update({ start: day(11) });
+  await db.doc("lessons/lB").update({ start: day(12) });
+  await call("owner", "POST", "/tutors/tA/pay", { rate: 60 });
+  await call("owner", "POST", "/tutors/tB/pay", { rate: 50 });
+  assert.equal((await call("tA", "POST", "/students/sA/lesson-done", { lessonId: "lA_own" })).status, 200);
+
+  // Only the owner, only a real month, only staff of this school, a real amount.
+  assert.equal((await call("tA", "POST", "/pay/paid", { uid: "tA", month: month, amount: 60 })).status, 403);
+  assert.equal((await call("owner", "POST", "/pay/paid", { uid: "tA", month: "2026-13", amount: 60 })).status, 400);
+  assert.equal((await call("owner", "POST", "/pay/paid", { uid: "tX", month: month, amount: 60 })).status, 404);
+  assert.equal((await call("owner", "POST", "/pay/paid", { uid: "tA", month: month, amount: -5 })).status, 400);
+  assert.equal((await call("owner", "POST", "/pay/paid", { uid: "tA", month: month, amount: "" })).status, 400);
+
+  assert.equal((await call("owner", "POST", "/pay/paid", { uid: "tA", month: month, amount: 60, note: "bank" })).status, 200);
+  assert.deepEqual(await recipients("pay"), ["tA"]);
+
+  const o = await call("owner", "GET", "/pay?month=" + month);
+  const rowA = o.body.teachers.find((t) => t.uid === "tA");
+  assert.equal(rowA.amount, 60);
+  assert.equal(rowA.payout.amount, 60);
+  assert.equal(rowA.payout.note, "bank");
+  assert.ok(rowA.payout.paidAt);
+  const rowB = o.body.teachers.find((t) => t.uid === "tB");
+  assert.equal(rowB ? rowB.payout : null, null);
+
+  // A teacher sees their own record, and no one else's.
+  const ta = await call("tA", "GET", "/pay?month=" + month);
+  assert.equal(ta.body.teachers.length, 1);
+  assert.equal(ta.body.teachers[0].payout.amount, 60);
+  await call("owner", "POST", "/pay/paid", { uid: "tB", month: month, amount: 10 });
+  const tb = await call("tB", "GET", "/pay?month=" + month);
+  assert.deepEqual(tb.body.teachers.map((t) => t.uid), ["tB"]);
+  assert.equal(tb.body.teachers[0].payout.amount, 10);
+
+  // A lesson marked after the payment: the record stays, the pay now differs.
+  assert.equal((await call("tB", "POST", "/students/sB/lesson-done", { lessonId: "lB" })).status, 200);
+  const o2 = await call("owner", "GET", "/pay?month=" + month);
+  const b2 = o2.body.teachers.find((t) => t.uid === "tB");
+  assert.deepEqual([b2.amount, b2.payout.amount], [50, 10]);
+
+  // Recording again replaces it; another month is separate; undo removes it.
+  await call("owner", "POST", "/pay/paid", { uid: "tB", month: month, amount: 50 });
+  assert.equal((await db.collection("payouts").where("uid", "==", "tB").get()).size, 1);
+  const other = await call("owner", "GET", "/pay?month=2020-01");
+  assert.equal(other.body.teachers.filter((t) => t.payout).length, 0);
+  assert.equal((await call("tA", "POST", "/pay/unpaid", { uid: "tB", month: month })).status, 403);
+  assert.equal((await call("owner", "POST", "/pay/unpaid", { uid: "tB", month: month })).status, 200);
+  assert.equal((await call("owner", "POST", "/pay/unpaid", { uid: "tB", month: month })).status, 404);
+  const o3 = await call("owner", "GET", "/pay?month=" + month);
+  assert.equal(o3.body.teachers.find((t) => t.uid === "tB").payout, null);
+
+  // Another school's owner cannot undo this school's record.
+  await db.doc("payouts/tA_" + month).update({ orgId: "org2" });
+  assert.equal((await call("owner", "POST", "/pay/unpaid", { uid: "tA", month: month })).status, 404);
+});
+
+/* ---------- time off ---------- */
+
+const dayIso = (daysFromNow) => new Date(Date.now() + daysFromNow * 86400000).toISOString().slice(0, 10);
+
+test("time off: teacher asks, owner sees lessons and ranked cover, approves, sets cover for exactly those days", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  // Bad requests change nothing.
+  assert.equal((await call("tB", "POST", "/time-off", { firstDay: dayIso(3), lastDay: dayIso(1) })).status, 400);
+  assert.equal((await call("tB", "POST", "/time-off", { firstDay: dayIso(-5), lastDay: dayIso(-2) })).status, 400);
+  assert.equal((await call("tB", "POST", "/time-off", { firstDay: dayIso(1), lastDay: dayIso(95) })).status, 400);
+  assert.equal((await call("tB", "POST", "/time-off", { firstDay: "2027-02-30" })).status, 400);
+  assert.equal((await call("u1", "POST", "/time-off", { firstDay: dayIso(1) })).status, 403);
+
+  // tB is away today to in 3 days: the group lesson (+24 h) and sB's lesson (+30 h) are theirs.
+  const r = await call("tB", "POST", "/time-off", { firstDay: dayIso(0), lastDay: dayIso(3), note: "family", uid: "tA" });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.status, "pending");
+  const id = r.body.id;
+  assert.equal((await get("timeOff/" + id)).uid, "tB"); // a teacher cannot ask for someone else
+  assert.deepEqual(await recipients("timeoff"), ["owner"]);
+  assert.equal((await call("tB", "POST", "/time-off", { firstDay: dayIso(2), lastDay: dayIso(4) })).status, 400); // overlaps
+
+  // Others cannot see or answer it.
+  assert.deepEqual((await call("tA", "GET", "/time-off")).body.items, []);
+  assert.equal((await call("tA", "POST", "/time-off/" + id + "/decide", { approve: true })).status, 403);
+  assert.equal((await call("tA", "POST", "/time-off/" + id + "/cancel")).status, 404);
+
+  const o = await call("owner", "GET", "/time-off");
+  const item = o.body.items.find((x) => x.id === id);
+  assert.deepEqual([item.lessons, item.uncovered], [2, 2]);
+  assert.deepEqual(item.uncoveredLessons.map((l) => l.id).sort(), ["lA_group", "lB"]);
+  // tA is free at those times; the owner teaches sO at the same moment as lB.
+  assert.deepEqual(item.suggestions.map((x) => [x.uid, x.clashes]), [["tA", 0], ["owner", 1]]);
+  assert.equal(item.suggestions.some((x) => x.uid === "tX"), false);
+  const t = await call("tB", "GET", "/time-off");
+  assert.equal(t.body.items[0].suggestions, undefined);
+
+  // Cover only once approved.
+  assert.equal((await call("owner", "POST", "/time-off/" + id + "/cover", { by: "tA" })).status, 400);
+  assert.equal((await call("owner", "POST", "/time-off/" + id + "/decide", { approve: true })).status, 200);
+  assert.equal((await call("owner", "POST", "/time-off/" + id + "/decide", { approve: false })).status, 400);
+  assert.equal((await db.collection("notifications").where("user", "==", "tB").where("type", "==", "timeoff").get()).size, 1);
+  assert.equal((await call("tB", "POST", "/time-off/" + id + "/cancel")).status, 400); // approved: owner only
+
+  const c = await call("owner", "POST", "/time-off/" + id + "/cover", { by: "tA" });
+  assert.equal(c.status, 200, JSON.stringify(c.body));
+  const sB = await get("students/sB");
+  assert.equal(sB.cover[0].uid, "tA");
+  assert.equal(sB.cover[0].for, "tB");
+  const stored = await get("timeOff/" + id);
+  assert.equal(sB.cover[0].until.toMillis(), stored.until.toMillis());
+  assert.equal(new Date(stored.until.toMillis()).toISOString(), dayIso(4) + "T00:00:00.000Z");
+  assert.equal((await get("groups/g")).cover[0].uid, "tA");
+  assert.ok((await get("students/sB")).teacherIds.includes("tA"));
+  const after = (await call("owner", "GET", "/time-off")).body.items.find((x) => x.id === id);
+  assert.deepEqual([after.lessons, after.uncovered, after.coverBy], [2, 0, "tA"]);
+
+  // Owner cancels: the teacher is told; the cover stays until the owner ends it.
+  assert.equal((await call("owner", "POST", "/time-off/" + id + "/cancel")).status, 200);
+  assert.equal((await get("timeOff/" + id)).status, "cancelled");
+  assert.equal((await get("students/sB")).cover.length, 1);
+  assert.equal((await call("owner", "GET", "/time-off")).body.items.length, 0);
+});
+
+test("time off: owner adds it (approved at once), only for this school; uncovered lessons warn the owner once", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  assert.equal((await call("owner", "POST", "/time-off", { uid: "tX", firstDay: dayIso(1) })).status, 404);
+  const r = await call("owner", "POST", "/time-off", { uid: "tA", firstDay: dayIso(0), lastDay: dayIso(2) });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.status, "approved");
+  assert.deepEqual(await recipients("timeoff"), ["tA"]);
+  // tA's own lesson (+48 h) has nobody covering: one warning, however often the scheduler runs.
+  await call("owner", "POST", "/scheduler/run");
+  await call("owner", "POST", "/scheduler/run");
+  const warn = (await db.collection("notifications").where("user", "==", "owner").where("type", "==", "timeoff").get()).docs.map((d) => d.data().title);
+  assert.deepEqual(warn, ["1 lesson not covered during tA's time off"]);
+
+  // A teacher withdraws their own pending request; the owner is told.
+  const p = await call("tB", "POST", "/time-off", { firstDay: dayIso(10) });
+  assert.equal((await call("tB", "POST", "/time-off/" + p.body.id + "/cancel")).status, 200);
+  assert.equal((await get("timeOff/" + p.body.id)).status, "withdrawn");
+  assert.equal((await call("tB", "GET", "/time-off")).body.items.length, 0);
+});
+
+/* ---------- changing who taught ---------- */
+
+test("who taught: owner moves a marked lesson to another teacher; pay follows; both teachers are told", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  const now = new Date();
+  const month = now.getUTCFullYear() + "-" + String(now.getUTCMonth() + 1).padStart(2, "0");
+  await db.doc("lessons/lB").update({ start: Timestamp.fromDate(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 12, 10))) });
+  await call("owner", "POST", "/tutors/tA/pay", { rate: 60 });
+  await call("owner", "POST", "/tutors/tB/pay", { rate: 50 });
+  assert.equal((await call("tB", "POST", "/students/sB/lesson-done", { lessonId: "lB" })).status, 200);
+  assert.equal((await get("lessons/lB")).taughtBy, "tB");
+
+  assert.equal((await call("tB", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tA" })).status, 403);
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tX" })).status, 400);
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tA" })).status, 200);
+  assert.equal((await get("lessons/lB")).taughtBy, "tA");
+
+  const p = (await call("owner", "GET", "/pay?month=" + month)).body.teachers;
+  assert.equal(p.find((t) => t.uid === "tA").amount, 60);
+  assert.equal((p.find((t) => t.uid === "tB") || { amount: 0 }).amount, 0);
+  const notes = async (uid) => (await db.collection("notifications").where("user", "==", uid).where("type", "==", "pay").get()).docs.map((d) => d.data().title);
+  assert.deepEqual(await notes("tB"), ["Lesson moved off your pay"]);
+  assert.deepEqual(await notes("tA"), ["Lesson added to your pay"]);
+
+  // Saving the same teacher again tells nobody.
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tA" })).status, 200);
+  assert.equal((await notes("tA")).length, 1);
+  // Moving it to the owner: only the teacher who loses it is told.
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "owner" })).status, 200);
+  assert.deepEqual((await notes("tA")).sort(), ["Lesson added to your pay", "Lesson moved off your pay"]);
+  assert.equal((await notes("tA")).length, 2);
+  assert.equal((await db.collection("notifications").where("user", "==", "owner").where("type", "==", "pay").get()).size, 0);
+});
+
+/* ---------- unmarked lesson reminders ---------- */
+
+test("unmarked lessons: teachers reminded once the next morning (cover first, requests left out); owner summary after 3 days", async () => {
+  const sent = async (uid) => (await db.collection("notifications").where("user", "==", uid).where("type", "==", "unmarked").get()).docs.map((d) => d.data());
+  // Before 9 am school time nothing is sent.
+  await call("owner", "POST", "/settings/timezone", { timezone: zoneWithHour(0, 8) });
+  await db.doc("lessons/lB").update({ start: at(-30) });
+  await call("owner", "POST", "/scheduler/run");
+  assert.equal((await db.collection("notifications").where("type", "==", "unmarked").get()).size, 0);
+
+  const tz = zoneWithHour(10, 22);
+  await call("owner", "POST", "/settings/timezone", { timezone: tz });
+  const h = Number(new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "2-digit", hour12: false }).format(new Date())) % 24;
+  const yesterday = at(-(h + 3)); // about 9 pm yesterday, school time
+  await db.doc("lessons/lB").update({ start: yesterday });                 // sB: tB
+  await db.doc("lessons/lA_group").update({ start: yesterday });           // group g: tB
+  await db.doc("students/sA").update({ cover: [{ uid: "tB", until: at(100), from: at(-120) }] });
+  await db.doc("lessons/lA_own").update({ start: yesterday });             // sA: tA, but tB covers
+  await db.doc("lessons/lB_req").set({ student: "sB", user: "", orgId: "org1", teacherIds: ["tB"], status: "scheduled", start: yesterday,
+    duration: 60, source: "manual", note: "", requestStatus: "pending", requestType: "cancel" });
+  await db.doc("lessons/lO").update({ start: at(-24 * 4 - 1) });          // owner's own, 4 days ago
+  await db.doc("lessons/lB_old").set({ student: "sB", user: "", orgId: "org1", teacherIds: ["tB"], status: "scheduled", start: at(-24 * 5),
+    duration: 60, source: "manual", note: "", requestStatus: "" });
+
+  await call("owner", "POST", "/scheduler/run");
+  await call("owner", "POST", "/scheduler/run");
+  const b = await sent("tB");
+  assert.equal(b.length, 1);
+  assert.equal(b[0].title, "3 lessons not marked yet");
+  assert.match(b[0].body, /sB/); assert.match(b[0].body, /sA/); assert.match(b[0].body, /G/);
+  assert.equal((await sent("tA")).length, 0);
+  assert.ok((await get("lessons/lB")).markReminderAt);
+  assert.equal((await get("lessons/lB_req")).markReminderAt, undefined);
+
+  const o = await sent("owner");
+  assert.equal(o.length, 1);
+  assert.equal(o[0].title, "2 lessons unmarked for 3+ days");
+  assert.match(o[0].body, /You: 1/);
+  assert.match(o[0].body, /tB: 1/);
+
+  // Each lesson is reminded about once: a new day sends nothing more to tB.
+  await db.collection("notifications").where("type", "==", "unmarked").get().then((s) => Promise.all(s.docs.map((d) => d.ref.delete())));
+  await call("owner", "POST", "/scheduler/run");
+  assert.equal((await sent("tB")).length, 0);
+});
+
+/* ---------- phone numbers for teachers ---------- */
+
+test("phones: hidden from teachers unless the owner turns it on per teacher; own students and running cover only; notes stay private", async () => {
+  await db.doc("studentPrivate/sA").set({ phone: "+971 50 111", note: "owner only" });
+  await db.doc("studentPrivate/sB").set({ phone: "+971 50 222", note: "owner only" });
+  const phoneOf = async (uid, id) => { const r = await call(uid, "GET", "/students/" + id); return [r.body.phoneShared, r.body.student.phone, r.body.student.note]; };
+
+  assert.deepEqual(await phoneOf("tA", "sA"), [false, "", ""]);
+  // Only the owner switches it, only for teachers of this school.
+  assert.equal((await call("tA", "POST", "/tutors/tA/see-phones", { allow: true })).status, 403);
+  assert.equal((await call("owner", "POST", "/tutors/tX/see-phones", { allow: true })).status, 404);
+  assert.equal((await call("owner", "POST", "/tutors/owner/see-phones", { allow: true })).status, 400);
+  assert.equal((await call("owner", "POST", "/tutors/tA/see-phones", { allow: true })).status, 200);
+  assert.equal((await call("owner", "GET", "/tutors")).body.tutors.find((t) => t.uid === "tA").seePhones, true);
+
+  assert.deepEqual(await phoneOf("tA", "sA"), [true, "+971 50 111", ""]);
+  // tB teaches sA only through the group: no phone, and tB was not switched on anyway.
+  assert.deepEqual(await phoneOf("tB", "sA"), [false, "", ""]);
+  await call("owner", "POST", "/tutors/tB/see-phones", { allow: true });
+  assert.deepEqual(await phoneOf("tB", "sA"), [false, "", ""]);
+  assert.deepEqual(await phoneOf("tB", "sB"), [true, "+971 50 222", ""]);
+  // Cover: only while it runs.
+  await db.doc("students/sB").update({ cover: [{ uid: "tA", until: at(48), from: at(24) }] });
+  await call("owner", "POST", "/scheduler/run");
+  assert.equal((await call("tA", "GET", "/students/sB")).status, 404); // not started: no access at all
+  await db.doc("students/sB").update({ cover: [{ uid: "tA", until: at(48) }], teacherIds: ["tA", "tB"] });
+  await call("owner", "POST", "/scheduler/run");
+  assert.deepEqual(await phoneOf("tA", "sB"), [true, "+971 50 222", ""]);
+  // Switched off again.
+  await call("owner", "POST", "/tutors/tA/see-phones", { allow: false });
+  assert.deepEqual(await phoneOf("tA", "sA"), [false, "", ""]);
+});
+
+/* ---------- group attendance ---------- */
+
+test("group attendance: per student and per session, by period; owner and the group's teachers only", async () => {
+  await db.doc("groups/g").update({ members: ["sA", "sB"] });
+  await db.doc("students/sX").set({ name: "sX", user: "", orgId: "org1", teachers: [], cover: [], teacherIds: [], remaining: 1, slots: [] });
+  const rec = (id, student, daysAgo, status, extra) => db.doc("lessons/" + id).set(Object.assign({ student: student, user: "", orgId: "org1", teacherIds: ["tB"],
+    status: status, start: Timestamp.fromDate(new Date(Math.floor(Date.now() / 3600000) * 3600000 - daysAgo * 86400000)), duration: 60, source: "group", group: "g", groupName: "G",
+    note: "", requestStatus: "" }, extra || {}));
+  await rec("s1a", "sA", 10, "done");
+  await rec("s1b", "sB", 10, "done", { noShow: true, absentNotice: { note: "ill", at: Timestamp.now() } });
+  await rec("s2a", "sA", 5, "done", { noShow: true });
+  await rec("s2b", "sB", 5, "done");
+  await rec("s2x", "sX", 5, "done");      // a student who has since left the group
+  await rec("s3a", "sA", 2, "cancelled");
+  await rec("s3b", "sB", 2, "cancelled");
+  await rec("s4a", "sA", 1, "scheduled");
+  await rec("s4b", "sB", 1, "scheduled");
+  await rec("s5a", "sA", 40, "done");
+
+  const r = await call("tB", "GET", "/groups/g/attendance?days=90");
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(r.body.sessions, { held: 3, cancelled: 1, unmarked: 1 });
+  assert.equal(r.body.averagePresent, 1.3);
+  const m = (id) => { const x = r.body.members.find((p) => p.id === id); return [x.attended, x.missed, x.told, x.rate, x.current]; };
+  assert.deepEqual(m("sA"), [2, 1, 0, 67, true]);
+  assert.deepEqual(m("sB"), [1, 1, 1, 50, true]);
+  assert.deepEqual(m("sX"), [1, 0, 0, 100, false]);
+  assert.deepEqual(r.body.members.map((p) => p.id), ["sA", "sB", "sX"]);
+  assert.deepEqual(r.body.recent[0].absent, ["sA"]);
+  assert.equal(r.body.recent[0].present, 2);
+
+  const r30 = await call("owner", "GET", "/groups/g/attendance?days=30");
+  assert.deepEqual(r30.body.members.find((p) => p.id === "sA").rate, 50);
+  assert.equal(r30.body.sessions.held, 2);
+
+  assert.equal((await call("tA", "GET", "/groups/g/attendance")).status, 404);
+  assert.equal((await call("tX", "GET", "/groups/g/attendance")).status, 404);
+  assert.equal((await call("u1", "GET", "/groups/g/attendance")).status, 403);
+});
+
+/* ---------- group waiting list ---------- */
+
+test("waiting list: owner only; students and enquiries; a freed place tells the owner who is first; adding takes them off", async () => {
+  await db.doc("groups/g").update({ maxSize: 1, members: ["sA"] });
+  // Teachers and students cannot see or change it.
+  assert.equal((await call("tB", "GET", "/groups/g/waitlist")).status, 403);
+  assert.equal((await call("tB", "POST", "/groups/g/waitlist", { name: "x" })).status, 403);
+
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist", { studentId: "sA" })).status, 409); // already a member
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist", { name: "" })).status, 400);
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist", { studentId: "sB", note: "evenings" })).status, 201);
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist", { studentId: "sB" })).status, 409); // already waiting
+  const enq = await call("owner", "POST", "/groups/g/waitlist", { name: "Dana", contact: "+971 50 999", note: "asked by phone" });
+  assert.equal(enq.status, 201);
+
+  let w = (await call("owner", "GET", "/groups/g/waitlist")).body;
+  assert.equal(w.hasPlace, false);
+  assert.deepEqual(w.waitlist.map((x) => [x.name, x.enquiry]), [["sB", false], ["Dana", true]]);
+  assert.equal((await call("owner", "GET", "/groups")).body.groups.find((g) => g.id === "g").waiting, 2);
+  assert.equal((await call("tB", "GET", "/groups")).body.groups.find((g) => g.id === "g").waiting, undefined);
+  // The group is full: adding from the list is refused.
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist/" + w.waitlist[0].id + "/add", {})).status, 409);
+
+  // A place frees up: the owner is told who is first, once.
+  assert.equal((await call("owner", "DELETE", "/groups/g/members/sA")).status, 200);
+  const notes = async () => (await db.collection("notifications").where("user", "==", "owner").where("type", "==", "group").get()).docs.map((d) => d.data());
+  const n = await notes();
+  assert.equal(n.length, 1);
+  assert.equal(n[0].title, "A place is free in G");
+  assert.match(n[0].body, /First on the waiting list: sB \(2 waiting\)/);
+
+  // Nobody joined automatically; the owner adds sB from the list.
+  assert.deepEqual((await get("groups/g")).members, []);
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist/" + w.waitlist[0].id + "/add", {})).status, 200);
+  assert.deepEqual((await get("groups/g")).members, ["sB"]);
+  w = (await call("owner", "GET", "/groups/g/waitlist")).body;
+  assert.deepEqual(w.waitlist.map((x) => x.name), ["Dana"]);
+
+  // The enquiry must become a student first.
+  await db.doc("groups/g").update({ maxSize: 2 });
+  const dana = w.waitlist[0].id;
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist/" + dana + "/add", {})).status, 400);
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist/" + dana + "/add", { studentId: "sO" })).status, 200);
+  assert.deepEqual((await get("groups/g")).members, ["sB", "sO"]);
+  assert.equal((await call("owner", "GET", "/groups/g/waitlist")).body.waitlist.length, 0);
+
+  // Raising the size with people waiting also tells the owner.
+  await call("owner", "POST", "/groups/g/waitlist", { name: "Eli" });
+  assert.equal((await call("owner", "PATCH", "/groups/g", { maxSize: 3 })).status, 200);
+  assert.ok((await notes()).some((x) => /Eli/.test(x.body)));
+  // Removing someone from the list.
+  const eli = (await call("owner", "GET", "/groups/g/waitlist")).body.waitlist[0].id;
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist/" + eli + "/remove", {})).status, 200);
+  assert.equal((await call("owner", "POST", "/groups/g/waitlist/" + eli + "/remove", {})).status, 404);
+});
+
+/* ---------- review fixes ---------- */
+
+test("time off: a group session counts once; cover the substitute has for another period is kept, an overlapping one is joined", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  // sB joins group g: the session at +24 h now has two member records.
+  await db.doc("groups/g").update({ members: ["sA", "sB"] });
+  await db.doc("lessons/lB_group").set({ student: "sB", user: "", orgId: "org1", teacherIds: ["tB"], status: "scheduled", start: (await get("lessons/lA_group")).start,
+    duration: 60, source: "group", group: "g", groupName: "G", note: "", requestStatus: "" });
+  const dayStartIso = (n) => Timestamp.fromDate(new Date(dayIso(n) + "T00:00:00.000Z"));
+  // tA already covers sB later on (days 20 to 25), and the group from day 2 to day 6.
+  await db.doc("students/sB").update({ cover: [{ uid: "tA", from: dayStartIso(20), until: dayStartIso(25), for: "tB" }] });
+  await db.doc("groups/g").update({ cover: [{ uid: "tA", from: dayStartIso(2), until: dayStartIso(6), for: "tB" }] });
+
+  const r = await call("owner", "POST", "/time-off", { uid: "tB", firstDay: dayIso(0), lastDay: dayIso(3) });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const item = (await call("owner", "GET", "/time-off")).body.items.find((x) => x.id === r.body.id);
+  assert.deepEqual([item.lessons, item.uncovered], [2, 2]);
+  assert.deepEqual(item.uncoveredLessons.map((l) => l.name).sort(), ["G", "sB"]);
+
+  const c = await call("owner", "POST", "/time-off/" + r.body.id + "/cover", { by: "tA" });
+  assert.equal(c.status, 200, JSON.stringify(c.body));
+  // sB: the later cover is untouched and reported as skipped.
+  const sB = await get("students/sB");
+  assert.equal(sB.cover.length, 1);
+  assert.equal(sB.cover[0].from.toMillis(), dayStartIso(20).toMillis());
+  assert.equal(sB.cover[0].until.toMillis(), dayStartIso(25).toMillis());
+  assert.deepEqual(c.body.skipped.map((x) => x.id), ["sB"]);
+  // g: one entry from now (no start date) to the later end of the two.
+  const g = await get("groups/g");
+  assert.equal(g.cover.length, 1);
+  assert.equal(g.cover[0].from, undefined);
+  assert.equal(g.cover[0].until.toMillis(), dayStartIso(6).toMillis());
+});
+
+test("time off for the owner: their own students' lessons count, and cover goes to their own students only", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  const r = await call("owner", "POST", "/time-off", { firstDay: dayIso(0), lastDay: dayIso(2) });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal((await get("timeOff/" + r.body.id)).uid, "owner");
+  const item = (await call("owner", "GET", "/time-off")).body.items.find((x) => x.id === r.body.id);
+  assert.deepEqual([item.lessons, item.uncovered], [1, 1]); // lO (sO has no teachers)
+  const c = await call("owner", "POST", "/time-off/" + r.body.id + "/cover", { by: "tA" });
+  assert.equal(c.status, 200, JSON.stringify(c.body));
+  assert.deepEqual((await get("students/sO")).cover.map((x) => x.uid), ["tA"]);
+  assert.ok((await get("students/sO")).teacherIds.includes("tA"));
+  assert.equal((await get("students/sB")).cover.length, 0);
+  assert.equal((await get("groups/g")).cover, undefined);
+});
+
+test("who taught: giving a lesson nobody was set for to a teacher tells that teacher", async () => {
+  await call("owner", "POST", "/settings/timezone", { timezone: "UTC" });
+  await db.doc("lessons/lB").update({ status: "done", taughtBy: "" });
+  const notes = async (uid) => (await db.collection("notifications").where("user", "==", uid).where("type", "==", "pay").get()).docs.map((d) => d.data().title);
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tA" })).status, 200);
+  assert.deepEqual(await notes("tA"), ["Lesson added to your pay"]);
+  assert.equal((await call("owner", "POST", "/pay/taught-by", { lessonIds: ["lB"], taughtBy: "tA" })).status, 200);
+  assert.equal((await notes("tA")).length, 1);
+});
+
+test("unmarked lessons: the substitute is reminded about a lesson they covered even after the cover has ended", async () => {
+  const sent = async (uid) => (await db.collection("notifications").where("user", "==", uid).where("type", "==", "unmarked").get()).docs.map((d) => d.data());
+  const tz = zoneWithHour(10, 22);
+  const h = Number(new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "2-digit", hour12: false }).format(new Date())) % 24;
+  await db.doc("lessons/lA_own").update({ start: at(-(h + 3)) }); // sA (tA), yesterday evening school time
+  await db.doc("students/sA").update({ cover: [{ uid: "tB", from: at(-120), until: at(5) }] });
+  // An hourly run while the cover still runs (before 9 am: no reminders yet).
+  await call("owner", "POST", "/settings/timezone", { timezone: zoneWithHour(0, 8) });
+  await call("owner", "POST", "/scheduler/run");
+  assert.deepEqual((await get("lessons/lA_own")).responsible, ["tB"]);
+  // The cover ends; the next morning's run takes it off and sends the reminder.
+  await db.doc("students/sA").update({ cover: [{ uid: "tB", from: at(-120), until: at(-0.5) }] });
+  await call("owner", "POST", "/settings/timezone", { timezone: tz });
+  await call("owner", "POST", "/scheduler/run");
+  assert.equal((await get("students/sA")).cover.length, 0);
+  assert.equal((await sent("tB")).length, 1);
+  assert.match((await sent("tB"))[0].body, /sA/);
+  assert.equal((await sent("tA")).length, 0);
 });

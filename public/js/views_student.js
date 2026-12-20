@@ -10,7 +10,7 @@ const LOG_LABEL = { start: "Package started", lesson: "Lesson done", package: "N
 const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 export async function renderStudent(root, user, boot) {
-  const state = { student: null, lessons: [], notifications: [], history: [], calMonth: monthStart(new Date()), calDay: "", calView: "list", calLessons: [], showAllPast: false, groups: [], groupsLoaded: false, packageStart: 0, timezone: "", referral: { code: "", link: "" }, cacheUsed: false, sections: { groups: true, upcoming: true, past: true, package: true, history: false } };
+  const state = { student: null, lessons: [], notifications: [], history: [], calMonth: monthStart(new Date()), calDay: "", calView: "list", calLessons: [], showAllPast: false, groups: [], groupsLoaded: false, packageStart: 0, timezone: "", lateCancelHours: 12, referral: { code: "", link: "" }, cacheUsed: false, sections: { groups: true, upcoming: true, past: true, package: true, history: false } };
   const unsubs = [];
   let timer = null;
   let disposed = false;
@@ -27,6 +27,7 @@ export async function renderStudent(root, user, boot) {
     try {
       const res = await api("GET", "/api/settings");
       state.timezone = res.timezone || "";
+      if (typeof res.lateCancelHours === "number") state.lateCancelHours = res.lateCancelHours;
       render();
     } catch (e) {
       // keep the browser's own time zone
@@ -160,7 +161,7 @@ export async function renderStudent(root, user, boot) {
 
   function pastRowHtml(lesson) {
     const start = toDate(lesson.start);
-    const badge = lesson.status === "done" ? '<span class="badge ok">Done</span>' : (lesson.status === "cancelled" ? '<span class="badge muted">Cancelled</span>' : '<span class="badge muted">Missed</span>');
+    const badge = lesson.status === "done" && lesson.lateCancel ? '<span class="badge soon">Late cancellation (counted)</span>' : lesson.status === "done" && lesson.noShow ? '<span class="badge soon">Missed (counted)</span>' : lesson.status === "done" ? '<span class="badge ok">Done</span>' : (lesson.status === "cancelled" ? '<span class="badge muted">Cancelled</span>' : '<span class="badge muted">Missed</span>');
     if (isGroup(lesson)) {
       const mates = mateNames(lesson.groupMembers);
       return '<div class="row past"><div class="time">' + esc(fmtTime(start)) + "</div>" +
@@ -242,7 +243,9 @@ export async function renderStudent(root, user, boot) {
         state.lessons = list;
         persistCache();
       }
-      render();
+      // The month calendar is a one-off read; a lesson change means it is read again.
+      if (started && state.calView === "calendar") loadMonth();
+      else render();
     }));
     unsubs.push(watchNotifications(user.uid, (list) => {
       const known = new Set(state.notifications.map((n) => n.id));
@@ -286,8 +289,21 @@ export async function renderStudent(root, user, boot) {
   }
   if (navigator.serviceWorker) navigator.serviceWorker.addEventListener("message", onMessage);
 
+  // A phone keeps the installed app suspended in the background. The live lists catch up
+  // by themselves, but the month calendar and groups are one-off reads, so they are read
+  // again when the app comes back to the screen.
+  function onResume() {
+    if (document.visibilityState === "visible") scheduleRefresh();
+  }
+  document.addEventListener("visibilitychange", onResume);
+  window.addEventListener("pageshow", onResume);
+  window.addEventListener("online", onResume);
+
   function cleanup() {
     disposed = true;
+    document.removeEventListener("visibilitychange", onResume);
+    window.removeEventListener("pageshow", onResume);
+    window.removeEventListener("online", onResume);
     clearTimeout(timer);
     unsubs.forEach((u) => { try { u(); } catch (e) { /* already gone */ } });
     if (navigator.serviceWorker) navigator.serviceWorker.removeEventListener("message", onMessage);
@@ -564,6 +580,7 @@ export async function renderStudent(root, user, boot) {
         '<div class="field"><label for="rType">What would you like?</label><select id="rType">' +
           '<option value="reschedule">Move to another time</option><option value="cancel">Cancel the lesson</option></select></div>' +
         '<div class="field" id="rWhenField"><label for="rStart">New date and time</label><input id="rStart" type="datetime-local" value="' + toLocalInput(suggested) + '"></div>' +
+        '<p class="hint" id="rLate" hidden style="margin-bottom:12px"></p>' +
         '<div class="field"><label for="rNote">Note for your tutor</label><textarea id="rNote" maxlength="300" placeholder="e.g. I have an exam that day"></textarea></div>',
       submitLabel: "Send request",
       onSubmit: async (form) => {
@@ -581,8 +598,14 @@ export async function renderStudent(root, user, boot) {
         load();
       }
     });
+    // Cancelling inside the cut-off uses the lesson up; say so before the student sends it.
+    const hours = state.lateCancelHours;
+    const late = hours > 0 && start.getTime() - Date.now() < hours * 3600000;
+    const lateNote = modal.form.querySelector("#rLate");
+    lateNote.textContent = "This lesson starts in less than " + hours + " hours. If your tutor approves the cancellation, it counts as a used lesson.";
     modal.form.querySelector("#rType").addEventListener("change", (e) => {
       modal.form.querySelector("#rWhenField").hidden = e.target.value === "cancel";
+      lateNote.hidden = !(late && e.target.value === "cancel");
     });
   }
 
@@ -591,7 +614,7 @@ export async function renderStudent(root, user, boot) {
     const start = toDate(lesson.start);
     const modal = openModal({
       title: "I can&#39;t attend",
-      body: '<p class="hint" style="margin-bottom:14px">' + esc(lesson.groupName || "Group lesson") + " — " + esc(dayLabel(start)) + " at " + esc(fmtTime(start)) + ". The lesson stays on the schedule; your tutor is told and decides what happens next.</p>" +
+      body: '<p class="hint" style="margin-bottom:14px">' + esc(lesson.groupName || "Group lesson") + " — " + esc(dayLabel(start)) + " at " + esc(fmtTime(start)) + ". Group lessons cannot be cancelled: if you miss it, the lesson still counts. Your tutor is told. If the whole group agrees to move the lesson, your tutor moves it and everyone keeps the lesson.</p>" +
         '<div class="field"><label for="aNote">Note for your tutor (optional)</label><textarea id="aNote" maxlength="300" placeholder="e.g. I am unwell">' + esc(lesson.absentNotice ? lesson.absentNotice.note || "" : "") + "</textarea></div>",
       submitLabel: "Send",
       onSubmit: async (form) => {
