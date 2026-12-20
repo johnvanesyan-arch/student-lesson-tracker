@@ -242,7 +242,9 @@ export async function renderStudent(root, user, boot) {
         state.lessons = list;
         persistCache();
       }
-      render();
+      // The month calendar is a one-off read; a lesson change means it is read again.
+      if (started && state.calView === "calendar") loadMonth();
+      else render();
     }));
     unsubs.push(watchNotifications(user.uid, (list) => {
       const known = new Set(state.notifications.map((n) => n.id));
@@ -286,8 +288,21 @@ export async function renderStudent(root, user, boot) {
   }
   if (navigator.serviceWorker) navigator.serviceWorker.addEventListener("message", onMessage);
 
+  // A phone keeps the installed app suspended in the background. The live lists catch up
+  // by themselves, but the month calendar and groups are one-off reads, so they are read
+  // again when the app comes back to the screen.
+  function onResume() {
+    if (document.visibilityState === "visible") scheduleRefresh();
+  }
+  document.addEventListener("visibilitychange", onResume);
+  window.addEventListener("pageshow", onResume);
+  window.addEventListener("online", onResume);
+
   function cleanup() {
     disposed = true;
+    document.removeEventListener("visibilitychange", onResume);
+    window.removeEventListener("pageshow", onResume);
+    window.removeEventListener("online", onResume);
     clearTimeout(timer);
     unsubs.forEach((u) => { try { u(); } catch (e) { /* already gone */ } });
     if (navigator.serviceWorker) navigator.serviceWorker.removeEventListener("message", onMessage);

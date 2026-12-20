@@ -155,8 +155,11 @@ export async function renderTutor(root, user, boot) {
         state.lessons = list;
         persistCache();
       }
-      if (state.tab === "schedule") loadMonth();
-      else render();
+      // Reload whichever schedule view is open (month or week); both are one-off reads.
+      if (state.tab === "schedule") {
+        if (state.calView === "week") loadWeek();
+        else loadMonth();
+      } else render();
     }));
     // Done lessons are only counted from the start of each student's current package
     // (see lessonCounts), so only those since the oldest current package are loaded.
@@ -308,8 +311,22 @@ export async function renderTutor(root, user, boot) {
   }
   if (navigator.serviceWorker) navigator.serviceWorker.addEventListener("message", onMessage);
 
+  // A phone keeps the installed app suspended in the background instead of closing it.
+  // The live listeners catch up by themselves when it comes back, but the month, week,
+  // groups and unmarked lists are one-off reads, so they are read again here. Without
+  // this a change made on another device stays invisible until the app is fully closed.
+  function onResume() {
+    if (document.visibilityState === "visible") scheduleRefresh();
+  }
+  document.addEventListener("visibilitychange", onResume);
+  window.addEventListener("pageshow", onResume);
+  window.addEventListener("online", onResume);
+
   function cleanup() {
     disposed = true;
+    document.removeEventListener("visibilitychange", onResume);
+    window.removeEventListener("pageshow", onResume);
+    window.removeEventListener("online", onResume);
     clearTimeout(timer);
     unsubs.forEach((u) => { try { u(); } catch (e) { /* already gone */ } });
     if (navigator.serviceWorker) navigator.serviceWorker.removeEventListener("message", onMessage);
