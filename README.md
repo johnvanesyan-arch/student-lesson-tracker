@@ -21,3 +21,6 @@ Another project name makes every sign-in fail with `EMAIL_NOT_FOUND`:
 ```bash
 npx firebase-tools@15 emulators:exec --config firebase.test.json --only firestore,auth --project demo-phase0 "cd functions && npm test"
 ```
+
+The database rules tests (25 tests, plus a run against the live `firestore.rules`) are in
+`docs/multi-teacher/tests`; see the README there.
