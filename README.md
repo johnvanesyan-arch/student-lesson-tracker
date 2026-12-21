@@ -14,3 +14,10 @@ Needs Java 11+.
 (cd functions && npm ci)
 npx firebase-tools@15 emulators:exec --config firebase.test.json --only firestore,auth --project demo-lesson-app "node tests/emulator-check.js"
 ```
+
+The unit tests in `functions/test` (78 tests) need the emulators under the project `demo-phase0`.
+Another project name makes every sign-in fail with `EMAIL_NOT_FOUND`:
+
+```bash
+npx firebase-tools@15 emulators:exec --config firebase.test.json --only firestore,auth --project demo-phase0 "cd functions && npm test"
+```
