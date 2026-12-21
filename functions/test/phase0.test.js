@@ -1,9 +1,12 @@
 // Phase 0 of multi-teacher scoping: stamping of new records and the backfill.
 // See docs/multi-teacher/PLAN.md, sections 8.3 and 12.
 //
-// Needs the Firestore and Auth emulators on 127.0.0.1:8085 and :9099, for example from
-// docs/multi-teacher/tests:  npx firebase emulators:start --only firestore,auth --project demo-phase0
-// Then, from the functions folder:  npm test
+// Needs the Firestore and Auth emulators running under the project "demo-phase0": the test
+// users are created in that project, so any other project name makes every sign-in fail with
+// EMAIL_NOT_FOUND. From the repository root:
+//   npx firebase-tools@15 emulators:exec --config firebase.test.json --only firestore,auth \
+//     --project demo-phase0 "cd functions && npm test"
+// (The emulators' own addresses are passed in; without them 127.0.0.1:8085 and :9099 are used.)
 
 const PROJECT = "demo-phase0";
 process.env.GCLOUD_PROJECT = PROJECT;
