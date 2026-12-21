@@ -428,6 +428,14 @@ async function changeCount(studentId, delta, type, note, extra) {
 /* ---------- skipped weekly times ---------- */
 // The scheduler fills in every weekly time that is still free. A weekly lesson that was
 // cancelled, moved or deleted must not come back, so the time it used to occupy is remembered here.
+// A lesson whose time came from a weekly or group schedule: when it is cancelled, moved or
+// deleted, the scheduler must not fill that time again. Lessons made by older versions of the
+// app have no source at all; they were booked from the weekly times, so they count as weekly.
+// Only a lesson added on a specific date ("manual") gives up nothing.
+function fromRecurringTime(lesson) {
+  return !!lesson && lesson.source !== "manual";
+}
+
 async function addSkip(studentId, start, reason, groupId) {
   const when = toDate(start);
   if (!studentId || !when) return;
@@ -519,6 +527,16 @@ async function generateForStudent(student, timeZone) {
     return t && typeof t.toDate === "function" ? t.toDate().getTime() : 0;
   }));
   (await skipTimes(student.id)).forEach((t) => have.add(t));
+  // A time that already has a cancelled lesson was given up on purpose. It is never booked
+  // again automatically, even when no skip was recorded for it (older lessons, or skips
+  // cleared by a change of weekly times). Putting the lesson back is done with Restore.
+  const cancelled = await db.collection("lessons")
+    .where("student", "==", student.id).where("status", "==", "cancelled")
+    .where("start", ">=", TS.now()).get();
+  cancelled.docs.forEach((d) => {
+    const t = d.data().start;
+    if (t && typeof t.toDate === "function") have.add(t.toDate().getTime());
+  });
 
   const now = new Date();
   const candidates = [];
@@ -3024,7 +3042,7 @@ app.patch("/lessons/:id", wrap(async (req, res) => {
   const oldStart = toDate(lesson.start);
 
   // A weekly or group time that is given up must not be filled in again by the scheduler.
-  const recurring = lesson.source === "weekly" || lesson.source === "group";
+  const recurring = fromRecurringTime(lesson);
   const groupId = lesson.source === "group" ? lesson.group : "";
   if (recurring && oldStart && oldStart.getTime() > Date.now()) {
     const moved = !!newStart && newStart.getTime() !== oldStart.getTime();
@@ -3055,7 +3073,7 @@ app.delete("/lessons/:id", wrap(async (req, res) => {
   if (!(await requireTutor(req, res))) return;
   const lesson = await getLesson(req.params.id);
   if (!lesson) return res.status(404).json({ error: "Lesson not found." });
-  if (lesson.source === "weekly" || lesson.source === "group") {
+  if (fromRecurringTime(lesson)) {
     const start = toDate(lesson.start);
     if (start && start.getTime() > Date.now()) {
       await addSkip(lesson.student, start, "Lesson deleted", lesson.source === "group" ? lesson.group : "");
@@ -3181,7 +3199,7 @@ app.post("/lessons/:id/decision", wrap(async (req, res) => {
   const updated = await getLesson(lesson.id);
 
   // The weekly time that was given up must not come back a minute later.
-  if (approve && lesson.source === "weekly") {
+  if (approve && fromRecurringTime(lesson) && lesson.source !== "group") {
     const oldStart = toDate(lesson.start);
     if (oldStart && oldStart.getTime() > Date.now()) {
       if (lesson.requestType === "cancel") await addSkip(lesson.student, oldStart, "Cancel approved");
@@ -4111,7 +4129,7 @@ app.post("/schedule/skip-date", wrap(async (req, res) => {
     batch.update(doc.ref, { status: "cancelled", skippedDate: dateKey, updatedAt: TS.now() });
     cancelled += 1;
     touched.add(data.student);
-    if (data.source === "weekly" || data.source === "group") {
+    if (fromRecurringTime(data)) {
       const start = toDate(data.start);
       const skip = { student: data.student, start: data.start, reason: "Skipped date", createdAt: TS.now() };
       if (data.source === "group") skip.group = data.group;

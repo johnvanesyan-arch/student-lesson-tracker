@@ -229,6 +229,41 @@ async function main() {
   await call("POST", "/scheduler/run", {}, T);
   check("lessons of an already archived student are cancelled by the scheduler", (await scheduledOf(old)).length === 0);
 
+  // ---- 5. a cancelled or deleted weekly time is never booked again by the scheduler
+  // Lessons made by older versions of the app have no "source"; cancelling one used to leave
+  // its time free, and the scheduler booked a second lesson on that date (seen live, 26 Dec 2026).
+  const wd1 = (new Date().getDay() + 2) % 7, wd2 = (new Date().getDay() + 4) % 7;
+  const ari = (await call("POST", "/students", { name: "Ari", bought: 12, remaining: 12, perWeek: 2, threshold: 1, allowClash: true,
+    slots: [{ day: wd1, time: "08:17", duration: 60 }, { day: wd2, time: "08:17", duration: 60 }] }, T)).body.student.id;
+  const ariLessons = (await scheduledOf(ari)).sort((a, b) => a.start.toMillis() - b.start.toMillis());
+  const ariAt = async (ms) => (await scheduledOf(ari)).filter((l) => l.start.toMillis() === ms);
+  check("weekly lessons booked for the test", ariLessons.length >= 4, ariLessons.length);
+  const [lc, ld, lw, lr] = ariLessons;
+  const { FieldValue: FV } = require(require.resolve("firebase-admin/firestore", { paths: [path] }));
+  await db.collection("lessons").doc(lc.id).update({ source: FV.delete() });
+  await db.collection("lessons").doc(ld.id).update({ source: FV.delete() });
+  await call("PATCH", "/lessons/" + lc.id, { status: "cancelled" }, T);
+  await call("DELETE", "/lessons/" + ld.id, null, T);
+  await call("PATCH", "/lessons/" + lw.id, { status: "cancelled" }, T);
+  await call("POST", "/scheduler/run", {}, T);
+  check("cancelled lesson without a source: its time is not booked again", (await ariAt(lc.start.toMillis())).length === 0);
+  check("deleted lesson without a source: its time is not booked again", (await ariAt(ld.start.toMillis())).length === 0);
+  check("cancelled weekly lesson: its time is not booked again", (await ariAt(lw.start.toMillis())).length === 0);
+  // Changing only the length of the weekly lessons clears the remembered times; the cancelled
+  // lessons still keep their dates free.
+  await call("PATCH", "/students/" + ari, { allowClash: true, slots: [{ day: wd1, time: "08:17", duration: 45 }, { day: wd2, time: "08:17", duration: 45 }] }, T);
+  await call("POST", "/scheduler/run", {}, T);
+  check("after a change of weekly times, cancelled dates stay free",
+    (await ariAt(lc.start.toMillis())).length === 0 && (await ariAt(lw.start.toMillis())).length === 0,
+    (await scheduledOf(ari)).map((l) => l.start.toDate().toISOString()));
+  const ariTimes = (await scheduledOf(ari)).map((l) => l.start.toMillis());
+  check("...and no time is booked twice", new Set(ariTimes).size === ariTimes.length);
+  // Restore still brings a cancelled lesson back, once.
+  await call("PATCH", "/lessons/" + lc.id, { status: "scheduled" }, T);
+  await call("POST", "/scheduler/run", {}, T);
+  check("restoring a cancelled lesson puts exactly one lesson back", (await ariAt(lc.start.toMillis())).length === 1);
+  check("...and a lesson that was never cancelled is untouched", (await ariAt(lr.start.toMillis())).length === 1);
+
   // delete removes private
   await call("DELETE", "/students/" + legacy.id, null, T);
   check("delete removes private doc", !(await db.collection("studentPrivate").doc(legacy.id).get()).exists);
